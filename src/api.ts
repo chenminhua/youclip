@@ -1,0 +1,50 @@
+import type { ImportVideoResponse, VideoDetail, VideoRecord } from "./types";
+
+async function invokeIfAvailable<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  if (!("__TAURI_INTERNALS__" in window)) {
+    throw new Error("Tauri runtime unavailable");
+  }
+
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<T>(command, args);
+}
+
+export async function listVideos(): Promise<VideoRecord[]> {
+  if (!("__TAURI_INTERNALS__" in window)) {
+    return [];
+  }
+
+  return invokeIfAvailable<VideoRecord[]>("list_videos");
+}
+
+export async function getVideoDetail(videoId: string): Promise<VideoDetail> {
+  if (!("__TAURI_INTERNALS__" in window)) {
+    throw new Error(`Video detail unavailable outside Tauri for ${videoId}.`);
+  }
+
+  return invokeIfAvailable<VideoDetail>("get_video_detail", { videoId });
+}
+
+export async function importVideo(url: string): Promise<ImportVideoResponse> {
+  if (!("__TAURI_INTERNALS__" in window)) {
+    const now = new Date().toISOString();
+    return {
+      video: {
+        id: `local-${Date.now()}`,
+        youtube_url: url,
+        youtube_video_id: null,
+        title: "Browser preview only",
+        channel_name: "Tauri runtime unavailable",
+        thumbnail_url: null,
+        duration_seconds: null,
+        status: "failed",
+        created_at: now,
+        updated_at: now,
+        last_opened_at: now,
+        notes: "Run the desktop app to import with yt-dlp."
+      }
+    };
+  }
+
+  return invokeIfAvailable<ImportVideoResponse>("import_video", { url });
+}

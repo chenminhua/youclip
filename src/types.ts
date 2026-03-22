@@ -1,0 +1,62 @@
+export type VideoStatus =
+  | "pending"
+  | "fetching_transcript"
+  | "transcript_ready"
+  | "translating"
+  | "completed"
+  | "failed";
+
+export interface VideoRecord {
+  id: string;
+  youtube_url: string;
+  youtube_video_id: string | null;
+  title: string;
+  channel_name: string;
+  thumbnail_url: string | null;
+  duration_seconds: number | null;
+  status: VideoStatus;
+  created_at: string;
+  updated_at: string;
+  last_opened_at: string | null;
+  notes: string | null;
+}
+
+export interface TranscriptRecord {
+  id: string;
+  video_id: string;
+  source_type: "subtitle" | "auto_subtitle" | "manual_import";
+  source_language: string;
+  raw_vtt_path: string | null;
+  clean_text_path: string | null;
+  fetch_status: "pending" | "running" | "completed" | "failed";
+  fetch_error: string | null;
+  text: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TranslationRecord {
+  id: string;
+  video_id: string;
+  transcript_id: string;
+  target_language: string;
+  model_name: string;
+  prompt_profile: string;
+  status: "pending" | "running" | "completed" | "failed";
+  output_text_path: string | null;
+  partial_output_text_path: string | null;
+  error_message: string | null;
+  text: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface VideoDetail {
+  video: VideoRecord;
+  transcript: TranscriptRecord | null;
+  translations: TranslationRecord[];
+}
+
+export interface ImportVideoResponse {
+  video: VideoRecord;
+}
