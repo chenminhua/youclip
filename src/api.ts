@@ -1,4 +1,4 @@
-import type { ImportVideoResponse, VideoDetail, VideoRecord } from "./types";
+import type { AppSettings, ImportVideoResponse, VideoDetail, VideoRecord } from "./types";
 
 async function invokeIfAvailable<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   if (!("__TAURI_INTERNALS__" in window)) {
@@ -104,4 +104,24 @@ export async function generateSummaries(videoId: string): Promise<void> {
   }
 
   return invokeIfAvailable<void>("generate_summaries", { videoId });
+}
+
+export async function getAppSettings(): Promise<AppSettings> {
+  if (!("__TAURI_INTERNALS__" in window)) {
+    return {
+      llm_profiles: [],
+      translation_profile_id: null,
+      summary_profile_id: null
+    };
+  }
+
+  return invokeIfAvailable<AppSettings>("get_app_settings");
+}
+
+export async function saveAppSettings(settings: AppSettings): Promise<AppSettings> {
+  if (!("__TAURI_INTERNALS__" in window)) {
+    throw new Error("Tauri runtime unavailable");
+  }
+
+  return invokeIfAvailable<AppSettings>("save_app_settings", { settings });
 }

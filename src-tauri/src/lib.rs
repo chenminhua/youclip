@@ -107,8 +107,6 @@ struct TimedTextSegment {
     text: String,
 }
 
-const DEFAULT_BASE_URL: &str = "https://stanai2.openai.azure.com/openai/v1/";
-const DEFAULT_MODEL: &str = "gpt-5-mini";
 const DEFAULT_TARGET_LANGUAGE: &str = "zh-CN";
 const TRANSLATION_CHUNK_LIMIT: usize = 2_000;
 const TRANSLATION_REQUEST_TIMEOUT_SECS: u64 = 120;
@@ -131,6 +129,39 @@ struct TranslationConfig {
     api_key: String,
     model: String,
     target_language: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+struct LlmProfile {
+    id: String,
+    name: String,
+    base_url: String,
+    api_key: String,
+    model: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+struct AppSettingsPayload {
+    llm_profiles: Vec<LlmProfile>,
+    translation_profile_id: Option<String>,
+    summary_profile_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct StoredLlmProfile {
+    id: String,
+    name: String,
+    base_url: String,
+    model: String,
+}
+
+#[derive(Debug, Clone)]
+struct StoredAppSettings {
+    llm_profiles: Vec<StoredLlmProfile>,
+    translation_profile_id: Option<String>,
+    summary_profile_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -281,6 +312,24 @@ impl Storage {
                   FOREIGN KEY(video_id) REFERENCES videos(id) ON DELETE CASCADE
                 );
 
+                CREATE TABLE IF NOT EXISTS llm_profiles (
+                  id TEXT PRIMARY KEY,
+                  name TEXT NOT NULL UNIQUE,
+                  base_url TEXT NOT NULL,
+                  model TEXT NOT NULL,
+                  created_at TEXT NOT NULL,
+                  updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS app_settings (
+                  singleton_key INTEGER PRIMARY KEY CHECK (singleton_key = 1),
+                  translation_profile_id TEXT,
+                  summary_profile_id TEXT,
+                  updated_at TEXT NOT NULL,
+                  FOREIGN KEY(translation_profile_id) REFERENCES llm_profiles(id) ON DELETE SET NULL,
+                  FOREIGN KEY(summary_profile_id) REFERENCES llm_profiles(id) ON DELETE SET NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_videos_updated_at ON videos(updated_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_translations_video_id ON translations(video_id, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_summaries_video_id ON summaries(video_id, created_at DESC);
@@ -371,7 +420,117 @@ impl Storage {
             )
             .map_err(|error| format!("Failed to add summaries index: {error}"))?;
 
+        connection
+            .execute(
+                "
+                INSERT INTO app_settings (singleton_key, translation_profile_id, summary_profile_id, updated_at)
+                VALUES (1, NULL, NULL, ?1)
+                ON CONFLICT(singleton_key) DO NOTHING
+                ",
+                [timestamp_now()],
+            )
+            .map_err(|error| format!("Failed to initialize settings row: {error}"))?;
+
         Ok(())
+    }
+
+    fn get_app_settings(&self) -> Result<StoredAppSettings, String> {
+        let connection = self.connection()?;
+        let mut statement = connection
+            .prepare(
+                "
+                SELECT id, name, base_url, model
+                FROM llm_profiles
+                ORDER BY datetime(updated_at) DESC, datetime(created_at) DESC
+                ",
+            )
+            .map_err(|error| format!("Failed to prepare llm profile query: {error}"))?;
+
+        let profile_rows = statement
+            .query_map([], |row| {
+                Ok(StoredLlmProfile {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    base_url: row.get(2)?,
+                    model: row.get(3)?,
+                })
+            })
+            .map_err(|error| format!("Failed to query llm profiles: {error}"))?;
+
+        let llm_profiles = profile_rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("Failed to decode llm profiles: {error}"))?;
+
+        let (translation_profile_id, summary_profile_id) = connection
+            .query_row(
+                "
+                SELECT translation_profile_id, summary_profile_id
+                FROM app_settings
+                WHERE singleton_key = 1
+                ",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|error| format!("Failed to load app settings: {error}"))?;
+
+        Ok(StoredAppSettings {
+            llm_profiles,
+            translation_profile_id,
+            summary_profile_id,
+        })
+    }
+
+    fn replace_app_settings(&self, settings: &StoredAppSettings) -> Result<(), String> {
+        let mut connection = self.connection()?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| format!("Failed to start settings transaction: {error}"))?;
+
+        transaction
+            .execute("DELETE FROM llm_profiles", [])
+            .map_err(|error| format!("Failed to replace llm profiles: {error}"))?;
+
+        let now = timestamp_now();
+        for profile in &settings.llm_profiles {
+            transaction
+                .execute(
+                    "
+                    INSERT INTO llm_profiles (id, name, base_url, model, created_at, updated_at)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                    ",
+                    params![
+                        profile.id,
+                        profile.name,
+                        profile.base_url,
+                        profile.model,
+                        &now,
+                        &now
+                    ],
+                )
+                .map_err(|error| format!("Failed to persist llm profile: {error}"))?;
+        }
+
+        transaction
+            .execute(
+                "
+                INSERT INTO app_settings (singleton_key, translation_profile_id, summary_profile_id, updated_at)
+                VALUES (1, ?1, ?2, ?3)
+                ON CONFLICT(singleton_key) DO UPDATE SET
+                  translation_profile_id = excluded.translation_profile_id,
+                  summary_profile_id = excluded.summary_profile_id,
+                  updated_at = excluded.updated_at
+                ",
+                params![
+                    settings.translation_profile_id,
+                    settings.summary_profile_id,
+                    &now
+                ],
+            )
+            .map_err(|error| format!("Failed to persist app settings: {error}"))?;
+
+        transaction
+            .commit()
+            .map_err(|error| format!("Failed to commit settings transaction: {error}"))
     }
 
     fn list_videos(&self) -> Result<Vec<VideoRecord>, String> {
@@ -787,18 +946,205 @@ fn timestamp_now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
-fn load_translation_config() -> Result<TranslationConfig, String> {
-    let api_key = env::var("AZURE_OPENAI_API_KEY")
-        .map_err(|_| "Missing AZURE_OPENAI_API_KEY environment variable.".to_string())?;
-    let base_url = env::var("AZURE_OPENAI_BASE_URL")
-        .or_else(|_| env::var("OPENAI_BASE_URL"))
-        .unwrap_or_else(|_| DEFAULT_BASE_URL.to_string());
-    let model = env::var("AZURE_OPENAI_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
+fn keychain_service_name(profile_id: &str) -> String {
+    format!("YouClip.llm.{profile_id}")
+}
+
+fn load_api_key_from_keychain(profile_id: &str) -> Result<String, String> {
+    let output = Command::new("security")
+        .args([
+            "find-generic-password",
+            "-s",
+            &keychain_service_name(profile_id),
+            "-a",
+            profile_id,
+            "-w",
+        ])
+        .output()
+        .map_err(|error| format!("Failed to read macOS Keychain: {error}"))?;
+
+    if !output.status.success() {
+        let detail = yt_dlp_error_detail(&output.stdout, &output.stderr, output.status);
+        return Err(format!("Missing API key in macOS Keychain for profile {profile_id}: {detail}"));
+    }
+
+    let api_key = String::from_utf8(output.stdout)
+        .map_err(|error| format!("Keychain returned non-UTF-8 API key: {error}"))?;
+    Ok(api_key.trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn save_api_key_to_keychain(profile_id: &str, api_key: &str) -> Result<(), String> {
+    let output = Command::new("security")
+        .args([
+            "add-generic-password",
+            "-U",
+            "-s",
+            &keychain_service_name(profile_id),
+            "-a",
+            profile_id,
+            "-w",
+            api_key,
+        ])
+        .output()
+        .map_err(|error| format!("Failed to write macOS Keychain: {error}"))?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Failed to write macOS Keychain: {}",
+            yt_dlp_error_detail(&output.stdout, &output.stderr, output.status)
+        ))
+    }
+}
+
+fn delete_api_key_from_keychain(profile_id: &str) {
+    let _ = Command::new("security")
+        .args([
+            "delete-generic-password",
+            "-s",
+            &keychain_service_name(profile_id),
+            "-a",
+            profile_id,
+        ])
+        .output();
+}
+
+fn hydrate_app_settings(settings: StoredAppSettings) -> Result<AppSettingsPayload, String> {
+    let llm_profiles = settings
+        .llm_profiles
+        .into_iter()
+        .map(|profile| {
+            Ok(LlmProfile {
+                api_key: load_api_key_from_keychain(&profile.id)?,
+                id: profile.id,
+                name: profile.name,
+                base_url: profile.base_url,
+                model: profile.model,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    Ok(AppSettingsPayload {
+        llm_profiles,
+        translation_profile_id: settings.translation_profile_id,
+        summary_profile_id: settings.summary_profile_id,
+    })
+}
+
+fn validate_app_settings(settings: &AppSettingsPayload) -> Result<(), String> {
+    let mut seen_names = std::collections::HashSet::new();
+    let profile_ids: std::collections::HashSet<_> =
+        settings.llm_profiles.iter().map(|profile| profile.id.as_str()).collect();
+
+    for profile in &settings.llm_profiles {
+        let profile_id = profile.id.trim();
+        let name = profile.name.trim();
+        let base_url = profile.base_url.trim();
+        let api_key = profile.api_key.trim();
+        let model = profile.model.trim();
+
+        if profile_id.is_empty() {
+            return Err("Each LLM profile must have an id.".to_string());
+        }
+        if name.is_empty() {
+            return Err("Each LLM profile must have a name.".to_string());
+        }
+        if !seen_names.insert(name.to_ascii_lowercase()) {
+            return Err(format!("LLM name \"{name}\" already exists."));
+        }
+        if base_url.is_empty() {
+            return Err(format!("LLM \"{name}\" must include a URL."));
+        }
+        if Url::parse(base_url).is_err() {
+            return Err(format!("LLM \"{name}\" has an invalid URL."));
+        }
+        if api_key.is_empty() {
+            return Err(format!("LLM \"{name}\" must include an API key."));
+        }
+        if model.is_empty() {
+            return Err(format!("LLM \"{name}\" must include a model."));
+        }
+    }
+
+    for (selected_id, usage) in [
+        (&settings.translation_profile_id, "translation"),
+        (&settings.summary_profile_id, "summarize"),
+    ] {
+        if let Some(profile_id) = selected_id {
+            if !profile_ids.contains(profile_id.as_str()) {
+                return Err(format!("Selected {usage} LLM no longer exists."));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn save_app_settings_payload(
+    storage: &Storage,
+    settings: AppSettingsPayload,
+) -> Result<AppSettingsPayload, String> {
+    validate_app_settings(&settings)?;
+
+    let existing = storage.get_app_settings()?;
+    let existing_ids: std::collections::HashSet<_> = existing
+        .llm_profiles
+        .iter()
+        .map(|profile| profile.id.clone())
+        .collect();
+    let next_ids: std::collections::HashSet<_> = settings
+        .llm_profiles
+        .iter()
+        .map(|profile| profile.id.clone())
+        .collect();
+
+    for profile in &settings.llm_profiles {
+        save_api_key_to_keychain(&profile.id, profile.api_key.trim())?;
+    }
+
+    for removed_id in existing_ids.difference(&next_ids) {
+        delete_api_key_from_keychain(removed_id);
+    }
+
+    let stored = StoredAppSettings {
+        llm_profiles: settings
+            .llm_profiles
+            .iter()
+            .map(|profile| StoredLlmProfile {
+                id: profile.id.clone(),
+                name: profile.name.trim().to_string(),
+                base_url: profile.base_url.trim().to_string(),
+                model: profile.model.trim().to_string(),
+            })
+            .collect(),
+        translation_profile_id: settings.translation_profile_id.clone(),
+        summary_profile_id: settings.summary_profile_id.clone(),
+    };
+
+    storage.replace_app_settings(&stored)?;
+    hydrate_app_settings(storage.get_app_settings()?)
+}
+
+fn load_translation_config(storage: &Storage, usage: &str) -> Result<TranslationConfig, String> {
+    let settings = storage.get_app_settings()?;
+    let selected_profile_id = match usage {
+        "translation" => settings.translation_profile_id,
+        "summary" => settings.summary_profile_id,
+        _ => None,
+    }
+    .ok_or_else(|| format!("No {usage} LLM has been selected in configuration."))?;
+
+    let profile = settings
+        .llm_profiles
+        .into_iter()
+        .find(|profile| profile.id == selected_profile_id)
+        .ok_or_else(|| format!("Selected {usage} LLM was not found."))?;
 
     Ok(TranslationConfig {
-        base_url,
-        api_key,
-        model,
+        base_url: profile.base_url,
+        api_key: load_api_key_from_keychain(&profile.id)?,
+        model: profile.model,
         target_language: DEFAULT_TARGET_LANGUAGE.to_string(),
     })
 }
@@ -1537,6 +1883,7 @@ fn failed_translation(
     translation_id: &str,
     video_id: &str,
     transcript_id: &str,
+    model_name: &str,
     created_at: &str,
     updated_at: &str,
     partial_output_text_path: Option<String>,
@@ -1547,7 +1894,7 @@ fn failed_translation(
         video_id: video_id.to_string(),
         transcript_id: transcript_id.to_string(),
         target_language: DEFAULT_TARGET_LANGUAGE.to_string(),
-        model_name: DEFAULT_MODEL.to_string(),
+        model_name: model_name.to_string(),
         prompt_profile: "default".to_string(),
         status: "failed".to_string(),
         output_text_path: None,
@@ -1859,7 +2206,7 @@ fn spawn_summary_job(
     created_at: String,
 ) {
     thread::spawn(move || {
-        let config = match load_translation_config() {
+        let config = match load_translation_config(&storage, "summary") {
             Ok(value) => value,
             Err(error) => {
                 let failed = failed_summary(
@@ -1975,21 +2322,17 @@ fn spawn_translation_job(
     initial_note: String,
 ) {
     thread::spawn(move || {
-        let config = match load_translation_config() {
+        let config = match load_translation_config(&storage, "translation") {
             Ok(value) => value,
             Err(error) => {
-                let (_, partial_path) = (PathBuf::new(), PathBuf::new());
                 let failed = failed_translation(
                     &translation_id,
                     &video_id,
                     &transcript.id,
+                    "Not configured",
                     &transcript.created_at,
                     &timestamp_now(),
-                    if partial_path.as_os_str().is_empty() {
-                        None
-                    } else {
-                        Some(partial_path.to_string_lossy().to_string())
-                    },
+                    None,
                     error.clone(),
                 );
                 let _ = storage.upsert_translation(&failed);
@@ -2007,6 +2350,7 @@ fn spawn_translation_job(
                 &translation_id,
                 &video_id,
                 &transcript.id,
+                &config.model,
                 &transcript.created_at,
                 &timestamp_now(),
                 None,
@@ -2029,6 +2373,7 @@ fn spawn_translation_job(
                     &translation_id,
                     &video_id,
                     &transcript.id,
+                    &config.model,
                     &transcript.created_at,
                     &timestamp_now(),
                     None,
@@ -2058,6 +2403,7 @@ fn spawn_translation_job(
                             &translation_id,
                             &video_id,
                             &transcript.id,
+                            &config.model,
                             &transcript.created_at,
                             &timestamp_now(),
                             Some(partial_path_string.clone()),
@@ -2093,12 +2439,12 @@ fn spawn_translation_job(
                         &translation_id,
                         &video_id,
                         &transcript.id,
+                        &config.model,
                         &transcript.created_at,
                         &timestamp_now(),
                         Some(partial_path_string.clone()),
                         error.clone(),
                     );
-                    failed.model_name = config.model.clone();
                     failed.text = read_text_file(&failed.partial_output_text_path);
                     let _ = storage.upsert_translation(&failed);
                     emit_translation_progress(&app_handle, &video_id, &failed);
@@ -2122,6 +2468,7 @@ fn spawn_translation_job(
                 &translation_id,
                 &video_id,
                 &transcript.id,
+                &config.model,
                 &transcript.created_at,
                 &timestamp_now(),
                 Some(partial_path_string),
@@ -2239,8 +2586,9 @@ fn spawn_import_job(
                 let _ = storage.upsert_transcript(&transcript);
                 emit_transcript_progress(&app_handle, &local_id, &transcript);
 
-                let model_name =
-                    env::var("AZURE_OPENAI_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
+                let model_name = load_translation_config(&storage, "translation")
+                    .map(|config| config.model)
+                    .unwrap_or_else(|_| "Not configured".to_string());
                 let note = match warning {
                     Some(detail) => format!(
                         "Metadata and transcript imported. Translation running in background. Partial subtitle warning: {detail}"
@@ -2385,6 +2733,19 @@ fn map_summary_row(row: &Row<'_>) -> rusqlite::Result<SummaryRecord> {
 #[tauri::command]
 fn list_videos(state: State<'_, AppState>) -> Result<Vec<VideoRecord>, String> {
     state.storage.list_videos()
+}
+
+#[tauri::command]
+fn get_app_settings(state: State<'_, AppState>) -> Result<AppSettingsPayload, String> {
+    hydrate_app_settings(state.storage.get_app_settings()?)
+}
+
+#[tauri::command]
+fn save_app_settings(
+    settings: AppSettingsPayload,
+    state: State<'_, AppState>,
+) -> Result<AppSettingsPayload, String> {
+    save_app_settings_payload(&state.storage, settings)
 }
 
 #[tauri::command]
@@ -2583,6 +2944,8 @@ pub fn run() {
             storage: Arc::new(storage),
         })
         .invoke_handler(tauri::generate_handler![
+            get_app_settings,
+            save_app_settings,
             list_videos,
             get_video_detail,
             import_video,

@@ -1,16 +1,20 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
 import {
   generateSummaries,
+  getAppSettings,
   getVideoDetail,
   importVideo,
   listVideos,
   markVideoDone,
   markVideoNew,
   restoreVideo,
+  saveAppSettings,
   trashVideo,
   updateVideoPlaybackPosition
 } from "./api";
 import type {
+  AppSettings,
+  LlmProfile,
   SummaryRecord,
   TimedTextSegment,
   TranscriptRecord,
@@ -21,6 +25,7 @@ import type {
 } from "./types";
 
 type LibraryFilter = "all" | "new" | "deleted";
+type AppScreen = "library" | "settings";
 
 interface TranslationProgressEvent {
   video_id: string;
@@ -51,6 +56,19 @@ function getErrorMessage(error: unknown): string {
   }
 
   return "Unknown error";
+}
+
+function createEmptyProfile(index: number): LlmProfile {
+  return {
+    id:
+      typeof crypto !== "undefined" && "randomUUID" in crypto
+        ? crypto.randomUUID()
+        : `llm-${Date.now()}-${index}`,
+    name: `LLM ${index + 1}`,
+    base_url: "",
+    api_key: "",
+    model: ""
+  };
 }
 
 function mergeVideoRecord(records: VideoRecord[], incoming: VideoRecord): VideoRecord[] {
@@ -437,11 +455,19 @@ function mapTranscriptIndexToTranslationIndex(
 }
 
 export default function App() {
+  const [activeScreen, setActiveScreen] = useState<AppScreen>("library");
   const [videos, setVideos] = useState<VideoRecord[]>([]);
   const [libraryFilter, setLibraryFilter] = useState<LibraryFilter>("all");
   const [selectedVideoId, setSelectedVideoId] = useState<string | null>(null);
   const [detail, setDetail] = useState<VideoDetail | null>(null);
   const [activeTab, setActiveTab] = useState<"transcript" | "translation" | "summary">("transcript");
+  const [settings, setSettings] = useState<AppSettings>({
+    llm_profiles: [],
+    translation_profile_id: null,
+    summary_profile_id: null
+  });
+  const [settingsLoading, setSettingsLoading] = useState(true);
+  const [savingSettings, setSavingSettings] = useState(false);
   const [url, setUrl] = useState("");
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
   const [search, setSearch] = useState("");
@@ -455,6 +481,7 @@ export default function App() {
 
   useEffect(() => {
     void reloadVideos();
+    void reloadSettings();
   }, []);
 
   useEffect(() => {
@@ -480,6 +507,23 @@ export default function App() {
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [isImportModalOpen, importing]);
+
+  useEffect(() => {
+    function handleGlobalKeyDown(event: KeyboardEvent) {
+      if (event.metaKey && !event.shiftKey && !event.ctrlKey && !event.altKey && event.key === ",") {
+        event.preventDefault();
+        setActiveScreen("settings");
+        return;
+      }
+
+      if (event.key === "Escape" && activeScreen === "settings" && !savingSettings) {
+        setActiveScreen("library");
+      }
+    }
+
+    window.addEventListener("keydown", handleGlobalKeyDown);
+    return () => window.removeEventListener("keydown", handleGlobalKeyDown);
+  }, [activeScreen, savingSettings]);
 
   useEffect(() => {
     if (!("__TAURI_INTERNALS__" in window)) {
@@ -672,6 +716,19 @@ export default function App() {
     }
   }
 
+  async function reloadSettings() {
+    setSettingsLoading(true);
+
+    try {
+      const response = await getAppSettings();
+      setSettings(response);
+    } catch (settingsError) {
+      setError(getErrorMessage(settingsError));
+    } finally {
+      setSettingsLoading(false);
+    }
+  }
+
   useEffect(() => {
     const visibleRecords = filterVideos(videos, libraryFilter, search);
     if (selectedVideoId && visibleRecords.some((video) => video.id === selectedVideoId)) {
@@ -695,6 +752,66 @@ export default function App() {
       setDetail(response);
     } catch (detailError) {
       setError(getErrorMessage(detailError));
+    }
+  }
+
+  function updateProfile(
+    profileId: string,
+    field: keyof Pick<LlmProfile, "name" | "base_url" | "api_key" | "model">,
+    value: string
+  ) {
+    setSettings((current) => ({
+      ...current,
+      llm_profiles: current.llm_profiles.map((profile) =>
+        profile.id === profileId ? { ...profile, [field]: value } : profile
+      )
+    }));
+  }
+
+  function handleAddProfile() {
+    setSettings((current) => {
+      const profile = createEmptyProfile(current.llm_profiles.length);
+      const nextProfiles = [...current.llm_profiles, profile];
+
+      return {
+        ...current,
+        llm_profiles: nextProfiles,
+        translation_profile_id: current.translation_profile_id ?? profile.id,
+        summary_profile_id: current.summary_profile_id ?? profile.id
+      };
+    });
+  }
+
+  function handleRemoveProfile(profileId: string) {
+    setSettings((current) => {
+      const nextProfiles = current.llm_profiles.filter((profile) => profile.id !== profileId);
+      const fallbackProfileId = nextProfiles[0]?.id ?? null;
+
+      return {
+        llm_profiles: nextProfiles,
+        translation_profile_id:
+          current.translation_profile_id === profileId
+            ? fallbackProfileId
+            : current.translation_profile_id,
+        summary_profile_id:
+          current.summary_profile_id === profileId ? fallbackProfileId : current.summary_profile_id
+      };
+    });
+  }
+
+  async function handleSaveSettings(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setSavingSettings(true);
+    setError(null);
+
+    try {
+      const saved = await saveAppSettings(settings);
+      setSettings(saved);
+      setActiveScreen("library");
+    } catch (settingsError) {
+      setError(getErrorMessage(settingsError));
+    } finally {
+      setSavingSettings(false);
     }
   }
 
@@ -939,6 +1056,166 @@ export default function App() {
     return "Deleted";
   }
 
+  function renderSettingsScreen() {
+    return (
+      <section className="content-pane settings-pane">
+        <form className="settings-form" onSubmit={handleSaveSettings}>
+          <div className="settings-header">
+            <div className="modal-copy">
+              <span className="eyebrow">Configuration</span>
+              <h2>LLM Profiles</h2>
+              <p className="status-note">
+                Configure model endpoint, key and default usage. API keys are stored in macOS Keychain.
+              </p>
+            </div>
+            <div className="modal-actions settings-actions">
+              <button
+                className="secondary-button"
+                type="button"
+                onClick={() => setActiveScreen("library")}
+                disabled={savingSettings}
+              >
+                Close
+              </button>
+              <button className="primary-button" type="submit" disabled={savingSettings || settingsLoading}>
+                {savingSettings ? "Saving..." : "Save"}
+              </button>
+            </div>
+          </div>
+
+          {settingsLoading ? <p className="empty-state">Loading configuration...</p> : null}
+
+          {!settingsLoading ? (
+            <>
+              <section className="document-card settings-card">
+                <div className="settings-card-header">
+                  <div>
+                    <span className="eyebrow">Defaults</span>
+                    <h3>Task Routing</h3>
+                  </div>
+                </div>
+
+                <div className="settings-grid">
+                  <label className="settings-field">
+                    <span>Translation LLM</span>
+                    <select
+                      className="text-input settings-select"
+                      value={settings.translation_profile_id ?? ""}
+                      onChange={(event) =>
+                        setSettings((current) => ({
+                          ...current,
+                          translation_profile_id: event.target.value || null
+                        }))
+                      }
+                    >
+                      <option value="">Not selected</option>
+                      {settings.llm_profiles.map((profile) => (
+                        <option key={profile.id} value={profile.id}>
+                          {profile.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label className="settings-field">
+                    <span>Summarize LLM</span>
+                    <select
+                      className="text-input settings-select"
+                      value={settings.summary_profile_id ?? ""}
+                      onChange={(event) =>
+                        setSettings((current) => ({
+                          ...current,
+                          summary_profile_id: event.target.value || null
+                        }))
+                      }
+                    >
+                      <option value="">Not selected</option>
+                      {settings.llm_profiles.map((profile) => (
+                        <option key={profile.id} value={profile.id}>
+                          {profile.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              </section>
+
+              <section className="settings-profile-list">
+                {settings.llm_profiles.map((profile, index) => (
+                  <article key={profile.id} className="document-card settings-card">
+                    <div className="settings-card-header">
+                      <div>
+                        <span className="eyebrow">LLM {index + 1}</span>
+                        <h3>{profile.name || `LLM ${index + 1}`}</h3>
+                      </div>
+                      <button
+                        className="secondary-button destructive-button"
+                        type="button"
+                        onClick={() => handleRemoveProfile(profile.id)}
+                        disabled={savingSettings}
+                      >
+                        Remove
+                      </button>
+                    </div>
+
+                    <div className="settings-grid">
+                      <label className="settings-field">
+                        <span>Name</span>
+                        <input
+                          className="text-input"
+                          type="text"
+                          value={profile.name}
+                          onChange={(event) => updateProfile(profile.id, "name", event.target.value)}
+                        />
+                      </label>
+
+                      <label className="settings-field">
+                        <span>Model</span>
+                        <input
+                          className="text-input"
+                          type="text"
+                          value={profile.model}
+                          onChange={(event) => updateProfile(profile.id, "model", event.target.value)}
+                        />
+                      </label>
+
+                      <label className="settings-field settings-field-wide">
+                        <span>URL</span>
+                        <input
+                          className="text-input"
+                          type="url"
+                          placeholder="https://..."
+                          value={profile.base_url}
+                          onChange={(event) => updateProfile(profile.id, "base_url", event.target.value)}
+                        />
+                      </label>
+
+                      <label className="settings-field settings-field-wide">
+                        <span>API Key</span>
+                        <input
+                          className="text-input"
+                          type="password"
+                          value={profile.api_key}
+                          onChange={(event) => updateProfile(profile.id, "api_key", event.target.value)}
+                        />
+                      </label>
+                    </div>
+                  </article>
+                ))}
+              </section>
+
+              <div className="settings-footer">
+                <button className="secondary-button" type="button" onClick={handleAddProfile} disabled={savingSettings}>
+                  Add LLM
+                </button>
+              </div>
+            </>
+          ) : null}
+        </form>
+      </section>
+    );
+  }
+
   return (
     <main className="app-shell">
       <section className="sidebar">
@@ -1015,6 +1292,7 @@ export default function App() {
         </div>
       </section>
 
+      {activeScreen === "settings" ? renderSettingsScreen() : (
       <section className="content-pane detail-pane">
         {detail ? <div className="detail-header-actions">{renderDetailActions(detail.video)}</div> : null}
 
@@ -1204,6 +1482,7 @@ export default function App() {
           </div>
         </div>
       </section>
+      )}
 
       {error ? <div className="error-banner">{error}</div> : null}
 

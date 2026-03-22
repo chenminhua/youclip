@@ -71,6 +71,20 @@ export interface SummaryRecord {
   updated_at: string;
 }
 
+export interface LlmProfile {
+  id: string;
+  name: string;
+  base_url: string;
+  api_key: string;
+  model: string;
+}
+
+export interface AppSettings {
+  llm_profiles: LlmProfile[];
+  translation_profile_id: string | null;
+  summary_profile_id: string | null;
+}
+
 export interface VideoDetail {
   video: VideoRecord;
   transcript: TranscriptRecord | null;

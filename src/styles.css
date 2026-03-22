@@ -21,7 +21,8 @@ body {
 }
 
 button,
-input {
+input,
+select {
   font: inherit;
 }
 
@@ -61,6 +62,10 @@ input {
 .detail-pane {
   border-right: 1px solid rgba(255, 255, 255, 0.1);
   overflow: hidden;
+}
+
+.settings-pane {
+  overflow: auto;
 }
 
 .video-card,
@@ -576,10 +581,69 @@ input {
   font-size: 1.35rem;
 }
 
+.modal-copy p {
+  margin: 0;
+  color: rgba(245, 241, 232, 0.68);
+}
+
 .modal-actions {
   display: flex;
   justify-content: flex-end;
   gap: 10px;
+}
+
+.settings-form,
+.settings-profile-list {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.settings-header,
+.settings-card-header,
+.settings-footer {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.settings-card {
+  padding: 24px;
+}
+
+.settings-card h3 {
+  margin: 4px 0 0;
+  font-size: 1.1rem;
+}
+
+.settings-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.settings-field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.settings-field span {
+  font-size: 0.86rem;
+  color: rgba(245, 241, 232, 0.78);
+}
+
+.settings-field-wide {
+  grid-column: 1 / -1;
+}
+
+.settings-select {
+  appearance: none;
+}
+
+.settings-actions {
+  flex: 0 0 auto;
 }
 
 @media (max-width: 1120px) {
@@ -606,6 +670,10 @@ input {
     width: 100%;
     max-height: none;
     min-height: 200px;
+  }
+
+  .settings-grid {
+    grid-template-columns: 1fr;
   }
 }
 
