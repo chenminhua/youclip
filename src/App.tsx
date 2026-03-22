@@ -1,6 +1,24 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
-import { getVideoDetail, importVideo, listVideos, updateVideoPlaybackPosition } from "./api";
-import type { TimedTextSegment, TranscriptRecord, TranslationRecord, VideoDetail, VideoRecord } from "./types";
+import {
+  getVideoDetail,
+  importVideo,
+  listVideos,
+  markVideoDone,
+  markVideoNew,
+  restoreVideo,
+  trashVideo,
+  updateVideoPlaybackPosition
+} from "./api";
+import type {
+  TimedTextSegment,
+  TranscriptRecord,
+  TranslationRecord,
+  VideoDetail,
+  VideoLibraryState,
+  VideoRecord
+} from "./types";
+
+type LibraryFilter = "all" | "new" | "deleted";
 
 interface TranslationProgressEvent {
   video_id: string;
@@ -413,6 +431,7 @@ function mapTranscriptIndexToTranslationIndex(
 
 export default function App() {
   const [videos, setVideos] = useState<VideoRecord[]>([]);
+  const [libraryFilter, setLibraryFilter] = useState<LibraryFilter>("all");
   const [selectedVideoId, setSelectedVideoId] = useState<string | null>(null);
   const [detail, setDetail] = useState<VideoDetail | null>(null);
   const [activeTab, setActiveTab] = useState<"transcript" | "translation">("transcript");
@@ -427,7 +446,7 @@ export default function App() {
   const translationParagraphRefs = useRef<Record<string, Array<HTMLParagraphElement | null>>>({});
 
   useEffect(() => {
-    void bootstrap();
+    void reloadVideos();
   }, []);
 
   useEffect(() => {
@@ -544,20 +563,78 @@ export default function App() {
     setCurrentPlaybackSeconds(detail?.video.playback_position_seconds ?? 0);
   }, [detail?.video.id, detail?.video.playback_position_seconds]);
 
-  async function bootstrap() {
+  function filterVideos(records: VideoRecord[], filter: LibraryFilter, query: string): VideoRecord[] {
+    return records.filter((video) => {
+      const matchesFilter =
+        filter === "all"
+          ? video.library_state !== "deleted"
+          : filter === "new"
+            ? video.library_state === "new"
+            : video.library_state === "deleted";
+
+      if (!matchesFilter) {
+        return false;
+      }
+
+      if (!query.trim()) {
+        return true;
+      }
+
+      const needle = query.toLowerCase();
+      return (
+        video.title.toLowerCase().includes(needle) ||
+        video.channel_name.toLowerCase().includes(needle) ||
+        video.youtube_url.toLowerCase().includes(needle)
+      );
+    });
+  }
+
+  async function reloadVideos(preferredSelectedId?: string | null) {
     setLoading(true);
     setError(null);
 
     try {
       const records = await listVideos();
       setVideos(records);
-      setSelectedVideoId((current) => current ?? records[0]?.id ?? null);
-    } catch (bootstrapError) {
-      setError(getErrorMessage(bootstrapError));
+      const visibleRecords = filterVideos(records, libraryFilter, search);
+      setSelectedVideoId((current) => {
+        const candidate = preferredSelectedId ?? current;
+        if (candidate && visibleRecords.some((video) => video.id === candidate)) {
+          return candidate;
+        }
+
+        return visibleRecords[0]?.id ?? null;
+      });
+      setDetail((current) => {
+        if (!current) {
+          return current;
+        }
+
+        return visibleRecords.some((video) => video.id === current.video.id) ? current : null;
+      });
+    } catch (reloadError) {
+      setError(getErrorMessage(reloadError));
     } finally {
       setLoading(false);
     }
   }
+
+  useEffect(() => {
+    const visibleRecords = filterVideos(videos, libraryFilter, search);
+    if (selectedVideoId && visibleRecords.some((video) => video.id === selectedVideoId)) {
+      return;
+    }
+
+    const nextSelectedId = visibleRecords[0]?.id ?? null;
+    setSelectedVideoId(nextSelectedId);
+    setDetail((current) => {
+      if (!current || current.video.id === nextSelectedId) {
+        return current;
+      }
+
+      return null;
+    });
+  }, [videos, libraryFilter, search, selectedVideoId]);
 
   async function loadVideoDetail(videoId: string) {
     try {
@@ -581,6 +658,7 @@ export default function App() {
     try {
       const response = await importVideo(url.trim());
       setVideos((current) => mergeVideoRecord(current, response.video));
+      setLibraryFilter("all");
       setSelectedVideoId(response.video.id);
       closeImportModal();
     } catch (importError) {
@@ -605,18 +683,54 @@ export default function App() {
     setUrl("");
   }
 
-  const filteredVideos = videos.filter((video) => {
-    if (!search.trim()) {
-      return true;
-    }
+  async function handleTrashVideo(videoId: string) {
+    setError(null);
 
-    const needle = search.toLowerCase();
-    return (
-      video.title.toLowerCase().includes(needle) ||
-      video.channel_name.toLowerCase().includes(needle) ||
-      video.youtube_url.toLowerCase().includes(needle)
-    );
-  });
+    try {
+      const updatedVideo = await trashVideo(videoId);
+      setVideos((current) => mergeVideoRecord(current, updatedVideo));
+    } catch (trashError) {
+      setError(getErrorMessage(trashError));
+    }
+  }
+
+  async function handleRestoreVideo(videoId: string) {
+    setError(null);
+
+    try {
+      const updatedVideo = await restoreVideo(videoId);
+      setVideos((current) => mergeVideoRecord(current, updatedVideo));
+      setSelectedVideoId(updatedVideo.id);
+    } catch (restoreError) {
+      setError(getErrorMessage(restoreError));
+    }
+  }
+
+  async function handleMarkVideoDone(videoId: string) {
+    setError(null);
+
+    try {
+      const updatedVideo = await markVideoDone(videoId);
+      setVideos((current) => mergeVideoRecord(current, updatedVideo));
+      setSelectedVideoId(updatedVideo.id);
+    } catch (markError) {
+      setError(getErrorMessage(markError));
+    }
+  }
+
+  async function handleMarkVideoNew(videoId: string) {
+    setError(null);
+
+    try {
+      const updatedVideo = await markVideoNew(videoId);
+      setVideos((current) => mergeVideoRecord(current, updatedVideo));
+      setSelectedVideoId(updatedVideo.id);
+    } catch (markError) {
+      setError(getErrorMessage(markError));
+    }
+  }
+
+  const filteredVideos = filterVideos(videos, libraryFilter, search);
 
   const transcriptParagraphs = detail?.transcript
     ? buildTimedParagraphs(detail.transcript.timed_segments, detail.transcript.text, detail.transcript.id)
@@ -690,6 +804,60 @@ export default function App() {
     });
   }
 
+  function renderDetailActions(video: VideoRecord) {
+    if (video.library_state === "new") {
+      return (
+        <>
+          <button className="secondary-button" type="button" onClick={() => void handleMarkVideoDone(video.id)}>
+            Done
+          </button>
+          <button
+            className="secondary-button destructive-button"
+            type="button"
+            onClick={() => void handleTrashVideo(video.id)}
+          >
+            Delete
+          </button>
+        </>
+      );
+    }
+
+    if (video.library_state === "done") {
+      return (
+        <>
+          <button className="secondary-button" type="button" onClick={() => void handleMarkVideoNew(video.id)}>
+            Undo
+          </button>
+          <button
+            className="secondary-button destructive-button"
+            type="button"
+            onClick={() => void handleTrashVideo(video.id)}
+          >
+            Delete
+          </button>
+        </>
+      );
+    }
+
+    return (
+      <button className="secondary-button" type="button" onClick={() => void handleRestoreVideo(video.id)}>
+        Restore
+      </button>
+    );
+  }
+
+  function formatLibraryStateLabel(libraryState: VideoLibraryState): string {
+    if (libraryState === "new") {
+      return "New";
+    }
+
+    if (libraryState === "done") {
+      return "Done";
+    }
+
+    return "Deleted";
+  }
+
   return (
     <main className="app-shell">
       <section className="sidebar">
@@ -703,6 +871,36 @@ export default function App() {
           />
           <button className="icon-button" type="button" aria-label="Add YouTube video" onClick={openImportModal}>
             +
+          </button>
+        </div>
+
+        <div className="tab-switcher" role="tablist" aria-label="Library scope">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={libraryFilter === "all"}
+            className={`tab-button ${libraryFilter === "all" ? "active" : ""}`}
+            onClick={() => setLibraryFilter("all")}
+          >
+            All
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={libraryFilter === "new"}
+            className={`tab-button ${libraryFilter === "new" ? "active" : ""}`}
+            onClick={() => setLibraryFilter("new")}
+          >
+            New
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={libraryFilter === "deleted"}
+            className={`tab-button ${libraryFilter === "deleted" ? "active" : ""}`}
+            onClick={() => setLibraryFilter("deleted")}
+          >
+            Deleted
           </button>
         </div>
 
@@ -726,6 +924,9 @@ export default function App() {
               </div>
               <div className="library-item-meta">
                 <span>{video.channel_name}</span>
+                <span className={`state-pill state-${video.library_state}`}>
+                  {formatLibraryStateLabel(video.library_state)}
+                </span>
                 <span>{formatDuration(video.duration_seconds)}</span>
               </div>
             </button>
@@ -734,6 +935,8 @@ export default function App() {
       </section>
 
       <section className="content-pane detail-pane">
+        {detail ? <div className="detail-header-actions">{renderDetailActions(detail.video)}</div> : null}
+
         <div className="video-card">
           {embedUrl ? (
             <VideoPlayer

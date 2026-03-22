@@ -34,6 +34,8 @@ struct VideoRecord {
     created_at: String,
     updated_at: String,
     last_opened_at: Option<String>,
+    library_state: String,
+    deleted_at: Option<String>,
     notes: Option<String>,
 }
 
@@ -206,6 +208,8 @@ impl Storage {
                   created_at TEXT NOT NULL,
                   updated_at TEXT NOT NULL,
                   last_opened_at TEXT,
+                  library_state TEXT NOT NULL DEFAULT 'new',
+                  deleted_at TEXT,
                   notes TEXT
                 );
 
@@ -245,7 +249,7 @@ impl Storage {
             )
             .map_err(|error| format!("Failed to initialize SQLite schema: {error}"))?;
 
-        let has_playback_position_column = {
+        let video_columns = {
             let mut statement = connection
                 .prepare("PRAGMA table_info(videos)")
                 .map_err(|error| format!("Failed to inspect videos schema: {error}"))?;
@@ -254,9 +258,13 @@ impl Storage {
                 .map_err(|error| format!("Failed to read videos schema: {error}"))?;
             rows.collect::<Result<Vec<_>, _>>()
                 .map_err(|error| format!("Failed to decode videos schema: {error}"))?
-                .into_iter()
-                .any(|name| name == "playback_position_seconds")
         };
+
+        let has_playback_position_column = video_columns
+            .iter()
+            .any(|name| name == "playback_position_seconds");
+        let has_library_state_column = video_columns.iter().any(|name| name == "library_state");
+        let has_deleted_at_column = video_columns.iter().any(|name| name == "deleted_at");
 
         if !has_playback_position_column {
             connection
@@ -266,6 +274,35 @@ impl Storage {
                 )
                 .map_err(|error| format!("Failed to migrate videos schema: {error}"))?;
         }
+
+        if !has_deleted_at_column {
+            connection
+                .execute("ALTER TABLE videos ADD COLUMN deleted_at TEXT", [])
+                .map_err(|error| format!("Failed to migrate videos schema: {error}"))?;
+        }
+
+        if !has_library_state_column {
+            connection
+                .execute(
+                    "ALTER TABLE videos ADD COLUMN library_state TEXT NOT NULL DEFAULT 'new'",
+                    [],
+                )
+                .map_err(|error| format!("Failed to migrate videos schema: {error}"))?;
+        }
+
+        connection
+            .execute(
+                "
+                UPDATE videos
+                SET library_state = CASE
+                  WHEN deleted_at IS NOT NULL THEN 'deleted'
+                  WHEN library_state IS NULL OR library_state = '' THEN 'new'
+                  ELSE library_state
+                END
+                ",
+                [],
+            )
+            .map_err(|error| format!("Failed to backfill video library state: {error}"))?;
 
         Ok(())
     }
@@ -277,7 +314,7 @@ impl Storage {
                 "
                 SELECT
                   id, youtube_url, youtube_video_id, title, channel_name, thumbnail_url,
-                  duration_seconds, playback_position_seconds, status, created_at, updated_at, last_opened_at, notes
+                  duration_seconds, playback_position_seconds, status, created_at, updated_at, last_opened_at, library_state, deleted_at, notes
                 FROM videos
                 ORDER BY datetime(updated_at) DESC, datetime(created_at) DESC
                 ",
@@ -299,7 +336,7 @@ impl Storage {
                 "
                 SELECT
                   id, youtube_url, youtube_video_id, title, channel_name, thumbnail_url,
-                  duration_seconds, playback_position_seconds, status, created_at, updated_at, last_opened_at, notes
+                  duration_seconds, playback_position_seconds, status, created_at, updated_at, last_opened_at, library_state, deleted_at, notes
                 FROM videos
                 WHERE id = ?1
                 ",
@@ -364,7 +401,7 @@ impl Storage {
                 "
                 SELECT
                   id, youtube_url, youtube_video_id, title, channel_name, thumbnail_url,
-                  duration_seconds, playback_position_seconds, status, created_at, updated_at, last_opened_at, notes
+                  duration_seconds, playback_position_seconds, status, created_at, updated_at, last_opened_at, library_state, deleted_at, notes
                 FROM videos
                 WHERE youtube_video_id = ?1
                 LIMIT 1
@@ -383,9 +420,9 @@ impl Storage {
                 "
                 INSERT INTO videos (
                   id, youtube_url, youtube_video_id, title, channel_name, thumbnail_url,
-                  duration_seconds, playback_position_seconds, status, created_at, updated_at, last_opened_at, notes
+                  duration_seconds, playback_position_seconds, status, created_at, updated_at, last_opened_at, library_state, deleted_at, notes
                 )
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                 ON CONFLICT(id) DO UPDATE SET
                   youtube_url = excluded.youtube_url,
                   youtube_video_id = excluded.youtube_video_id,
@@ -397,6 +434,8 @@ impl Storage {
                   status = excluded.status,
                   updated_at = excluded.updated_at,
                   last_opened_at = excluded.last_opened_at,
+                  library_state = excluded.library_state,
+                  deleted_at = excluded.deleted_at,
                   notes = excluded.notes
                 ",
                 params![
@@ -412,6 +451,8 @@ impl Storage {
                     video.created_at,
                     video.updated_at,
                     video.last_opened_at,
+                    video.library_state,
+                    video.deleted_at,
                     video.notes
                 ],
             )
@@ -527,7 +568,7 @@ impl Storage {
                 "
                 SELECT
                   id, youtube_url, youtube_video_id, title, channel_name, thumbnail_url,
-                  duration_seconds, playback_position_seconds, status, created_at, updated_at, last_opened_at, notes
+                  duration_seconds, playback_position_seconds, status, created_at, updated_at, last_opened_at, library_state, deleted_at, notes
                 FROM videos
                 WHERE id = ?1
                 ",
@@ -536,6 +577,42 @@ impl Storage {
             )
             .optional()
             .map_err(|error| format!("Failed to reload video after playback update: {error}"))?
+            .ok_or_else(|| "Video not found".to_string())
+    }
+
+    fn update_video_library_state(
+        &self,
+        video_id: &str,
+        library_state: &str,
+        deleted_at: Option<&str>,
+    ) -> Result<VideoRecord, String> {
+        let connection = self.connection()?;
+        let updated_at = timestamp_now();
+        connection
+            .execute(
+                "
+                UPDATE videos
+                SET library_state = ?2, deleted_at = ?3, updated_at = ?4
+                WHERE id = ?1
+                ",
+                params![video_id, library_state, deleted_at, updated_at],
+            )
+            .map_err(|error| format!("Failed to update library state: {error}"))?;
+
+        connection
+            .query_row(
+                "
+                SELECT
+                  id, youtube_url, youtube_video_id, title, channel_name, thumbnail_url,
+                  duration_seconds, playback_position_seconds, status, created_at, updated_at, last_opened_at, library_state, deleted_at, notes
+                FROM videos
+                WHERE id = ?1
+                ",
+                [video_id],
+                map_video_row,
+            )
+            .optional()
+            .map_err(|error| format!("Failed to reload video after library state update: {error}"))?
             .ok_or_else(|| "Video not found".to_string())
     }
 
@@ -1243,6 +1320,8 @@ fn imported_video_record(
         created_at: created_at.to_string(),
         updated_at: updated_at.to_string(),
         last_opened_at: Some(updated_at.to_string()),
+        library_state: "new".to_string(),
+        deleted_at: None,
         notes,
     }
 }
@@ -1797,7 +1876,9 @@ fn map_video_row(row: &Row<'_>) -> rusqlite::Result<VideoRecord> {
         created_at: row.get(9)?,
         updated_at: row.get(10)?,
         last_opened_at: row.get(11)?,
-        notes: row.get(12)?,
+        library_state: row.get(12)?,
+        deleted_at: row.get(13)?,
+        notes: row.get(14)?,
     })
 }
 
@@ -1858,6 +1939,35 @@ fn update_video_playback_position(
 }
 
 #[tauri::command]
+fn trash_video(video_id: String, state: State<'_, AppState>) -> Result<VideoRecord, String> {
+    let deleted_at = timestamp_now();
+    state
+        .storage
+        .update_video_library_state(&video_id, "deleted", Some(&deleted_at))
+}
+
+#[tauri::command]
+fn restore_video(video_id: String, state: State<'_, AppState>) -> Result<VideoRecord, String> {
+    state
+        .storage
+        .update_video_library_state(&video_id, "done", None)
+}
+
+#[tauri::command]
+fn mark_video_done(video_id: String, state: State<'_, AppState>) -> Result<VideoRecord, String> {
+    state
+        .storage
+        .update_video_library_state(&video_id, "done", None)
+}
+
+#[tauri::command]
+fn mark_video_new(video_id: String, state: State<'_, AppState>) -> Result<VideoRecord, String> {
+    state
+        .storage
+        .update_video_library_state(&video_id, "new", None)
+}
+
+#[tauri::command]
 fn import_video(
     url: String,
     app_handle: AppHandle,
@@ -1883,7 +1993,7 @@ fn import_video(
 
     let created_at = timestamp_now();
     let local_id = Uuid::new_v4().to_string();
-    let initial_video = imported_video_record(
+        let initial_video = imported_video_record(
         &local_id,
         extracted_video_id.clone(),
         trimmed_url,
@@ -1925,7 +2035,11 @@ pub fn run() {
             list_videos,
             get_video_detail,
             import_video,
-            update_video_playback_position
+            update_video_playback_position,
+            trash_video,
+            restore_video,
+            mark_video_done,
+            mark_video_new
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

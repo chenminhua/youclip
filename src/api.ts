@@ -39,6 +39,38 @@ export async function updateVideoPlaybackPosition(
   });
 }
 
+export async function trashVideo(videoId: string): Promise<VideoRecord> {
+  if (!("__TAURI_INTERNALS__" in window)) {
+    throw new Error("Tauri runtime unavailable");
+  }
+
+  return invokeIfAvailable<VideoRecord>("trash_video", { videoId });
+}
+
+export async function restoreVideo(videoId: string): Promise<VideoRecord> {
+  if (!("__TAURI_INTERNALS__" in window)) {
+    throw new Error("Tauri runtime unavailable");
+  }
+
+  return invokeIfAvailable<VideoRecord>("restore_video", { videoId });
+}
+
+export async function markVideoDone(videoId: string): Promise<VideoRecord> {
+  if (!("__TAURI_INTERNALS__" in window)) {
+    throw new Error("Tauri runtime unavailable");
+  }
+
+  return invokeIfAvailable<VideoRecord>("mark_video_done", { videoId });
+}
+
+export async function markVideoNew(videoId: string): Promise<VideoRecord> {
+  if (!("__TAURI_INTERNALS__" in window)) {
+    throw new Error("Tauri runtime unavailable");
+  }
+
+  return invokeIfAvailable<VideoRecord>("mark_video_new", { videoId });
+}
+
 export async function importVideo(url: string): Promise<ImportVideoResponse> {
   if (!("__TAURI_INTERNALS__" in window)) {
     const now = new Date().toISOString();
@@ -56,6 +88,8 @@ export async function importVideo(url: string): Promise<ImportVideoResponse> {
         created_at: now,
         updated_at: now,
         last_opened_at: now,
+        library_state: "new",
+        deleted_at: null,
         notes: "Run the desktop app to import with yt-dlp."
       }
     };

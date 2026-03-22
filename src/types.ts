@@ -6,6 +6,8 @@ export type VideoStatus =
   | "completed"
   | "failed";
 
+export type VideoLibraryState = "new" | "done" | "deleted";
+
 export interface VideoRecord {
   id: string;
   youtube_url: string;
@@ -19,6 +21,8 @@ export interface VideoRecord {
   created_at: string;
   updated_at: string;
   last_opened_at: string | null;
+  library_state: VideoLibraryState;
+  deleted_at: string | null;
   notes: string | null;
 }
 

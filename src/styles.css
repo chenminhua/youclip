@@ -102,6 +102,7 @@ input {
 
 .library-toolbar,
 .library-list,
+.detail-header-actions,
 .detail-content,
 .detail-tabs,
 .pane-body,
@@ -132,6 +133,13 @@ input {
   flex: 1;
   min-height: 0;
   overflow: hidden;
+}
+
+.detail-header-actions {
+  flex: 0 0 auto;
+  align-items: flex-end;
+  flex-direction: row;
+  justify-content: flex-end;
 }
 
 .detail-tabs {
@@ -239,6 +247,12 @@ input {
   border: 1px solid rgba(255, 255, 255, 0.08);
 }
 
+.destructive-button {
+  background: rgba(124, 28, 28, 0.3);
+  color: #ffd8d8;
+  border-color: rgba(255, 122, 122, 0.22);
+}
+
 .icon-button {
   flex: 0 0 auto;
   width: 46px;
@@ -307,6 +321,30 @@ input {
   gap: 10px;
   font-size: 0.78rem;
   color: rgba(245, 241, 232, 0.64);
+}
+
+.state-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.state-new {
+  background: rgba(244, 199, 109, 0.14);
+  color: #ffe4a6;
+}
+
+.state-done {
+  background: rgba(103, 177, 120, 0.14);
+  color: #c8f2d0;
+}
+
+.state-deleted {
+  background: rgba(179, 77, 77, 0.18);
+  color: #ffd0d0;
 }
 
 .library-item-spinner {
