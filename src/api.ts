@@ -97,3 +97,11 @@ export async function importVideo(url: string): Promise<ImportVideoResponse> {
 
   return invokeIfAvailable<ImportVideoResponse>("import_video", { url });
 }
+
+export async function generateSummaries(videoId: string): Promise<void> {
+  if (!("__TAURI_INTERNALS__" in window)) {
+    throw new Error("Tauri runtime unavailable");
+  }
+
+  return invokeIfAvailable<void>("generate_summaries", { videoId });
+}

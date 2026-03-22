@@ -1,5 +1,6 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
 import {
+  generateSummaries,
   getVideoDetail,
   importVideo,
   listVideos,
@@ -10,6 +11,7 @@ import {
   updateVideoPlaybackPosition
 } from "./api";
 import type {
+  SummaryRecord,
   TimedTextSegment,
   TranscriptRecord,
   TranslationRecord,
@@ -32,6 +34,11 @@ interface TranscriptProgressEvent {
 
 interface VideoProgressEvent {
   video: VideoRecord;
+}
+
+interface SummaryProgressEvent {
+  video_id: string;
+  summary: SummaryRecord;
 }
 
 function getErrorMessage(error: unknown): string {
@@ -434,12 +441,13 @@ export default function App() {
   const [libraryFilter, setLibraryFilter] = useState<LibraryFilter>("all");
   const [selectedVideoId, setSelectedVideoId] = useState<string | null>(null);
   const [detail, setDetail] = useState<VideoDetail | null>(null);
-  const [activeTab, setActiveTab] = useState<"transcript" | "translation">("transcript");
+  const [activeTab, setActiveTab] = useState<"transcript" | "translation" | "summary">("transcript");
   const [url, setUrl] = useState("");
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
   const [importing, setImporting] = useState(false);
+  const [summaryRequestVideoId, setSummaryRequestVideoId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [currentPlaybackSeconds, setCurrentPlaybackSeconds] = useState(0);
   const transcriptParagraphRefs = useRef<Array<HTMLParagraphElement | null>>([]);
@@ -539,7 +547,39 @@ export default function App() {
         });
       });
 
-      unlistenFns.push(unlistenTranslation, unlistenTranscript, unlistenVideo);
+      const unlistenSummary = await listen<SummaryProgressEvent>("summary-progress", (event) => {
+        const payload = event.payload;
+
+        setDetail((current) => {
+          if (!current || current.video.id !== payload.video_id) {
+            return current;
+          }
+
+          const nextSummaries = [...current.summaries];
+          const existingIndex = nextSummaries.findIndex((summary) => summary.id === payload.summary.id);
+
+          if (existingIndex >= 0) {
+            nextSummaries[existingIndex] = payload.summary;
+          } else {
+            nextSummaries.unshift(payload.summary);
+          }
+
+          nextSummaries.sort((left, right) => {
+            if (left.source_kind !== right.source_kind) {
+              return left.source_kind === "transcript" ? -1 : 1;
+            }
+
+            return Date.parse(right.updated_at) - Date.parse(left.updated_at);
+          });
+
+          return {
+            ...current,
+            summaries: nextSummaries
+          };
+        });
+      });
+
+      unlistenFns.push(unlistenTranslation, unlistenTranscript, unlistenVideo, unlistenSummary);
     })();
 
     return () => {
@@ -562,6 +602,19 @@ export default function App() {
   useEffect(() => {
     setCurrentPlaybackSeconds(detail?.video.playback_position_seconds ?? 0);
   }, [detail?.video.id, detail?.video.playback_position_seconds]);
+
+  useEffect(() => {
+    if (summaryRequestVideoId !== detail?.video.id) {
+      return;
+    }
+
+    const summaries = detail?.summaries ?? [];
+    if (summaries.some((summary) => summary.status === "running" || summary.status === "pending")) {
+      return;
+    }
+
+    setSummaryRequestVideoId(null);
+  }, [detail?.summaries, detail?.video.id, summaryRequestVideoId]);
 
   function filterVideos(records: VideoRecord[], filter: LibraryFilter, query: string): VideoRecord[] {
     return records.filter((video) => {
@@ -730,6 +783,19 @@ export default function App() {
     }
   }
 
+  async function handleGenerateSummaries(videoId: string) {
+    setError(null);
+    setSummaryRequestVideoId(videoId);
+
+    try {
+      await generateSummaries(videoId);
+      setActiveTab("summary");
+    } catch (summaryError) {
+      setSummaryRequestVideoId(null);
+      setError(getErrorMessage(summaryError));
+    }
+  }
+
   const filteredVideos = filterVideos(videos, libraryFilter, search);
 
   const transcriptParagraphs = detail?.transcript
@@ -739,6 +805,21 @@ export default function App() {
     id: translation.id,
     paragraphs: buildTranscriptParagraphs(translation.text)
   })) ?? [];
+  const sortedSummaries = [...(detail?.summaries ?? [])].sort((left, right) => {
+    if (left.source_kind !== right.source_kind) {
+      return left.source_kind === "transcript" ? -1 : 1;
+    }
+
+    return Date.parse(right.updated_at) - Date.parse(left.updated_at);
+  });
+  const visibleSummaries = sortedSummaries.filter(
+    (summary) => summary.status === "completed" || summary.status === "failed"
+  );
+  const hasAnySummaries = sortedSummaries.length > 0;
+  const summaryHasReturned = visibleSummaries.length > 0;
+  const summaryIsGenerating =
+    detail?.video.id === summaryRequestVideoId ||
+    sortedSummaries.some((summary) => summary.status === "running" || summary.status === "pending");
   const embedUrl = getEmbedUrl(detail?.video);
   transcriptParagraphRefs.current = transcriptParagraphs.map(
     (_, index) => transcriptParagraphRefs.current[index] ?? null
@@ -976,10 +1057,21 @@ export default function App() {
               >
                 Translation
               </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "summary"}
+                className={`tab-button ${activeTab === "summary" ? "active" : ""}`}
+                onClick={() => setActiveTab("summary")}
+              >
+                Summary
+              </button>
             </div>
           </div>
 
-          <div className={`pane-body ${activeTab === "translation" ? "translations-stack" : ""}`}>
+          <div
+            className={`pane-body ${activeTab === "translation" || activeTab === "summary" ? "translations-stack" : ""}`}
+          >
             {activeTab === "transcript" ? (
               detail?.transcript ? (
                 <article className="document-card reading-card">
@@ -1009,7 +1101,7 @@ export default function App() {
               ) : (
                 <p className="empty-state">Transcript content will appear here after import.</p>
               )
-            ) : (
+            ) : activeTab === "translation" ? (
               <>
                 {translationParagraphs.length ? (
                   translationParagraphs.map((translation) => (
@@ -1046,6 +1138,68 @@ export default function App() {
                   <p className="empty-state">No translation variants yet.</p>
                 )}
               </>
+            ) : (
+              <div className="summary-pane">
+                {!hasAnySummaries ? (
+                  <div className="summary-hero">
+                    <button
+                      className="primary-button"
+                      type="button"
+                      onClick={() => detail && void handleGenerateSummaries(detail.video.id)}
+                      disabled={!detail || summaryIsGenerating}
+                    >
+                      {summaryIsGenerating ? "Generating..." : "Generate summary"}
+                    </button>
+                  </div>
+                ) : null}
+
+                {!summaryHasReturned && summaryIsGenerating ? (
+                  <div className="summary-loading" aria-live="polite">
+                    <span className="summary-spinner" aria-hidden="true" />
+                    <p className="empty-state">Summaries are being generated.</p>
+                  </div>
+                ) : null}
+
+                {!summaryHasReturned && !summaryIsGenerating ? (
+                  <p className="empty-state summary-empty">
+                    Generate summary to create a concise overview for this video.
+                  </p>
+                ) : null}
+
+                {visibleSummaries.map((summary) => (
+                  <article key={summary.id} className="document-card reading-card summary-card">
+                    <div className="summary-card-header">
+                      <span className="eyebrow">
+                        {summary.source_kind === "transcript" ? "Transcript Summary" : "Translation Summary"}
+                      </span>
+                      <span className="summary-language">{summary.source_language}</span>
+                    </div>
+                    <div className="reading-flow">
+                      <p>{summary.text}</p>
+                    </div>
+                  </article>
+                ))}
+
+                {hasAnySummaries ? (
+                  <div className="summary-footer">
+                    <button
+                      className="secondary-button"
+                      type="button"
+                      onClick={() => detail && void handleGenerateSummaries(detail.video.id)}
+                      disabled={!detail || summaryIsGenerating}
+                    >
+                      {summaryIsGenerating ? "Regenerating..." : "Regenerate summary"}
+                    </button>
+                  </div>
+                ) : null}
+
+                {summaryHasReturned && summaryIsGenerating ? (
+                  <div className="summary-inline-loading" aria-live="polite">
+                    <span className="summary-spinner" aria-hidden="true" />
+                    <span>Waiting for the remaining summary...</span>
+                  </div>
+                ) : null}
+              </div>
             )}
           </div>
         </div>

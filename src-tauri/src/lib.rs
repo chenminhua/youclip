@@ -76,10 +76,27 @@ struct TranslationRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+struct SummaryRecord {
+    id: String,
+    video_id: String,
+    source_kind: String,
+    source_record_id: String,
+    source_language: String,
+    status: String,
+    output_text_path: Option<String>,
+    error_message: Option<String>,
+    text: String,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 struct VideoDetail {
     video: VideoRecord,
     transcript: Option<TranscriptRecord>,
     translations: Vec<TranslationRecord>,
+    summaries: Vec<SummaryRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,6 +151,13 @@ struct TranscriptProgressEvent {
 #[serde(rename_all = "snake_case")]
 struct VideoProgressEvent {
     video: VideoRecord,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+struct SummaryProgressEvent {
+    video_id: String,
+    summary: SummaryRecord,
 }
 
 impl YtDlpMetadata {
@@ -243,8 +267,23 @@ impl Storage {
                   FOREIGN KEY(video_id) REFERENCES videos(id) ON DELETE CASCADE
                 );
 
+                CREATE TABLE IF NOT EXISTS summaries (
+                  id TEXT PRIMARY KEY,
+                  video_id TEXT NOT NULL,
+                  source_kind TEXT NOT NULL,
+                  source_record_id TEXT NOT NULL,
+                  source_language TEXT NOT NULL,
+                  status TEXT NOT NULL,
+                  output_text_path TEXT,
+                  error_message TEXT,
+                  created_at TEXT NOT NULL,
+                  updated_at TEXT NOT NULL,
+                  FOREIGN KEY(video_id) REFERENCES videos(id) ON DELETE CASCADE
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_videos_updated_at ON videos(updated_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_translations_video_id ON translations(video_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_summaries_video_id ON summaries(video_id, created_at DESC);
                 ",
             )
             .map_err(|error| format!("Failed to initialize SQLite schema: {error}"))?;
@@ -303,6 +342,34 @@ impl Storage {
                 [],
             )
             .map_err(|error| format!("Failed to backfill video library state: {error}"))?;
+
+        connection
+            .execute(
+                "
+                CREATE TABLE IF NOT EXISTS summaries (
+                  id TEXT PRIMARY KEY,
+                  video_id TEXT NOT NULL,
+                  source_kind TEXT NOT NULL,
+                  source_record_id TEXT NOT NULL,
+                  source_language TEXT NOT NULL,
+                  status TEXT NOT NULL,
+                  output_text_path TEXT,
+                  error_message TEXT,
+                  created_at TEXT NOT NULL,
+                  updated_at TEXT NOT NULL,
+                  FOREIGN KEY(video_id) REFERENCES videos(id) ON DELETE CASCADE
+                )
+                ",
+                [],
+            )
+            .map_err(|error| format!("Failed to migrate summaries schema: {error}"))?;
+
+        connection
+            .execute(
+                "CREATE INDEX IF NOT EXISTS idx_summaries_video_id ON summaries(video_id, created_at DESC)",
+                [],
+            )
+            .map_err(|error| format!("Failed to add summaries index: {error}"))?;
 
         Ok(())
     }
@@ -387,14 +454,41 @@ impl Storage {
             .map(hydrate_translation)
             .collect();
 
+        let mut summary_statement = connection
+            .prepare(
+                "
+                SELECT
+                  id, video_id, source_kind, source_record_id, source_language,
+                  status, output_text_path, error_message, created_at, updated_at
+                FROM summaries
+                WHERE video_id = ?1
+                ORDER BY CASE source_kind WHEN 'transcript' THEN 0 ELSE 1 END, datetime(created_at) DESC
+                ",
+            )
+            .map_err(|error| format!("Failed to prepare summaries query: {error}"))?;
+
+        let summary_rows = summary_statement
+            .query_map([video_id], map_summary_row)
+            .map_err(|error| format!("Failed to query summaries: {error}"))?;
+        let summaries = summary_rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("Failed to decode summaries: {error}"))?
+            .into_iter()
+            .map(hydrate_summary)
+            .collect();
+
         Ok(VideoDetail {
             video,
             transcript,
             translations,
+            summaries,
         })
     }
 
-    fn find_video_by_youtube_video_id(&self, youtube_video_id: &str) -> Result<Option<VideoRecord>, String> {
+    fn find_video_by_youtube_video_id(
+        &self,
+        youtube_video_id: &str,
+    ) -> Result<Option<VideoRecord>, String> {
         let connection = self.connection()?;
         connection
             .query_row(
@@ -546,6 +640,50 @@ impl Storage {
         Ok(())
     }
 
+    fn upsert_summary(&self, summary: &SummaryRecord) -> Result<(), String> {
+        let connection = self.connection()?;
+        connection
+            .execute(
+                "
+                INSERT INTO summaries (
+                  id, video_id, source_kind, source_record_id, source_language,
+                  status, output_text_path, error_message, created_at, updated_at
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                ON CONFLICT(id) DO UPDATE SET
+                  source_kind = excluded.source_kind,
+                  source_record_id = excluded.source_record_id,
+                  source_language = excluded.source_language,
+                  status = excluded.status,
+                  output_text_path = excluded.output_text_path,
+                  error_message = excluded.error_message,
+                  updated_at = excluded.updated_at
+                ",
+                params![
+                    summary.id,
+                    summary.video_id,
+                    summary.source_kind,
+                    summary.source_record_id,
+                    summary.source_language,
+                    summary.status,
+                    summary.output_text_path,
+                    summary.error_message,
+                    summary.created_at,
+                    summary.updated_at
+                ],
+            )
+            .map_err(|error| format!("Failed to persist summary record: {error}"))?;
+        Ok(())
+    }
+
+    fn delete_summaries_for_video(&self, video_id: &str) -> Result<(), String> {
+        let connection = self.connection()?;
+        connection
+            .execute("DELETE FROM summaries WHERE video_id = ?1", [video_id])
+            .map_err(|error| format!("Failed to remove summary records: {error}"))?;
+        Ok(())
+    }
+
     fn update_video_playback_position(
         &self,
         video_id: &str,
@@ -626,6 +764,10 @@ impl Storage {
 
     fn translations_dir(&self, video_id: &str) -> PathBuf {
         self.video_dir(video_id).join("translations")
+    }
+
+    fn summaries_dir(&self, video_id: &str) -> PathBuf {
+        self.video_dir(video_id).join("summaries")
     }
 }
 
@@ -791,6 +933,12 @@ fn build_translation_prompt(target_language: &str, text: &str) -> String {
     )
 }
 
+fn build_summary_prompt(source_label: &str, source_language: &str, text: &str) -> String {
+    format!(
+        "Summarize the following YouTube {source_label} in {source_language}. Keep the summary concise but information-dense. Use short paragraphs, preserve the main arguments, key examples, and notable conclusions. Do not mention that this is a summary and do not add facts that are not in the text.\n\nContent:\n{text}"
+    )
+}
+
 fn extract_translation_text(payload: &Value) -> Option<String> {
     if let Some(output_text) = payload.get("output_text").and_then(Value::as_str) {
         let normalized = output_text.trim();
@@ -872,7 +1020,9 @@ fn translate_chunk(
                     thread::sleep(Duration::from_millis(750));
                     continue;
                 }
-                return Err(last_error.unwrap_or_else(|| "Azure OpenAI request failed.".to_string()));
+                return Err(
+                    last_error.unwrap_or_else(|| "Azure OpenAI request failed.".to_string())
+                );
             }
         };
 
@@ -893,6 +1043,48 @@ fn translate_chunk(
     }
 
     Err(last_error.unwrap_or_else(|| "Azure OpenAI request failed.".to_string()))
+}
+
+fn summarize_text(
+    client: &Client,
+    config: &TranslationConfig,
+    source_label: &str,
+    source_language: &str,
+    text: &str,
+) -> Result<String, String> {
+    let endpoint = format!("{}/responses", config.base_url.trim_end_matches('/'));
+    let request_body = serde_json::json!({
+        "model": config.model,
+        "input": build_summary_prompt(source_label, source_language, text)
+    });
+
+    let response = client
+        .post(&endpoint)
+        .header("api-key", &config.api_key)
+        .header("content-type", "application/json")
+        .json(&request_body)
+        .send()
+        .map_err(|error| {
+            format!(
+                "Azure OpenAI summary request failed: {}",
+                format_error_chain(&error)
+            )
+        })?;
+
+    let status = response.status();
+    if !status.is_success() {
+        let body = response
+            .text()
+            .unwrap_or_else(|_| "Failed to read Azure error body.".to_string());
+        return Err(format!("Azure OpenAI returned {}: {}", status, body));
+    }
+
+    let payload = response
+        .json::<Value>()
+        .map_err(|error| format!("Failed to parse Azure OpenAI summary response: {error}"))?;
+
+    extract_translation_text(&payload)
+        .ok_or_else(|| "Azure OpenAI response did not include summary text.".to_string())
 }
 
 fn format_error_chain(error: &dyn Error) -> String {
@@ -928,7 +1120,10 @@ fn choose_subtitle_file(files: &[PathBuf]) -> Option<PathBuf> {
 }
 
 fn subtitle_priority(path: &Path) -> u8 {
-    let name = path.file_name().and_then(|value| value.to_str()).unwrap_or_default();
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
 
     if name.contains(".en.") || name.contains(".en-") {
         return 0;
@@ -946,7 +1141,10 @@ fn subtitle_priority(path: &Path) -> u8 {
 }
 
 fn extract_language_tag(path: &Path, video_id: &str) -> String {
-    let file_name = path.file_name().and_then(|value| value.to_str()).unwrap_or_default();
+    let file_name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
     let without_ext = file_name.strip_suffix(".vtt").unwrap_or(file_name);
     let prefix = format!("{video_id}.");
     let language = without_ext.strip_prefix(&prefix).unwrap_or(without_ext);
@@ -1239,7 +1437,11 @@ fn fetch_transcript(
     let warning = if output.status.success() {
         None
     } else {
-        Some(yt_dlp_error_detail(&output.stdout, &output.stderr, output.status))
+        Some(yt_dlp_error_detail(
+            &output.stdout,
+            &output.stderr,
+            output.status,
+        ))
     };
 
     Ok((
@@ -1284,7 +1486,12 @@ fn transcript_placeholder(
     }
 }
 
-fn failure_transcript(video_id: &str, created_at: &str, updated_at: &str, error: String) -> TranscriptRecord {
+fn failure_transcript(
+    video_id: &str,
+    created_at: &str,
+    updated_at: &str,
+    error: String,
+) -> TranscriptRecord {
     transcript_placeholder(video_id, created_at, updated_at, "failed", Some(error))
 }
 
@@ -1380,8 +1587,9 @@ fn running_translation(
 
 fn write_text_file(path: &Path, text: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("Failed to create directory for {}: {error}", path.display()))?;
+        fs::create_dir_all(parent).map_err(|error| {
+            format!("Failed to create directory for {}: {error}", path.display())
+        })?;
     }
 
     fs::write(path, text.as_bytes())
@@ -1440,6 +1648,28 @@ fn hydrate_translation(mut translation: TranslationRecord) -> TranslationRecord 
     translation
 }
 
+fn hydrate_summary(mut summary: SummaryRecord) -> SummaryRecord {
+    let primary_text = read_text_file(&summary.output_text_path);
+
+    summary.text = if !primary_text.is_empty() {
+        primary_text
+    } else if summary.status == "failed" {
+        summary
+            .error_message
+            .as_ref()
+            .map(|error| format!("Summary failed.\n\n{error}"))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    summary
+}
+
+fn normalize_language_tag(value: &str) -> String {
+    value.trim().trim_end_matches("-orig").to_ascii_lowercase()
+}
+
 fn sanitize_for_filename(value: &str) -> String {
     value
         .chars()
@@ -1484,7 +1714,12 @@ fn update_video_status(
     Ok(())
 }
 
-fn build_translation_paths(storage: &Storage, video_id: &str, model_name: &str, created_at: &str) -> (PathBuf, PathBuf) {
+fn build_translation_paths(
+    storage: &Storage,
+    video_id: &str,
+    model_name: &str,
+    created_at: &str,
+) -> (PathBuf, PathBuf) {
     let translations_dir = storage.translations_dir(video_id);
     let safe_model = sanitize_for_filename(model_name);
     let safe_target = sanitize_for_filename(DEFAULT_TARGET_LANGUAGE);
@@ -1502,12 +1737,43 @@ fn build_translation_paths(storage: &Storage, video_id: &str, model_name: &str, 
     )
 }
 
-fn emit_translation_progress(app_handle: &AppHandle, video_id: &str, translation: &TranslationRecord) {
+fn build_summary_path(
+    storage: &Storage,
+    video_id: &str,
+    source_kind: &str,
+    source_language: &str,
+    created_at: &str,
+) -> PathBuf {
+    let summaries_dir = storage.summaries_dir(video_id);
+    let safe_kind = sanitize_for_filename(source_kind);
+    let safe_language = sanitize_for_filename(source_language);
+    let safe_timestamp = timestamp_for_filename(created_at);
+
+    summaries_dir.join(format!(
+        "{safe_kind}__{safe_language}__{safe_timestamp}.txt"
+    ))
+}
+
+fn emit_translation_progress(
+    app_handle: &AppHandle,
+    video_id: &str,
+    translation: &TranslationRecord,
+) {
     let _ = app_handle.emit(
         "translation-progress",
         TranslationProgressEvent {
             video_id: video_id.to_string(),
             translation: translation.clone(),
+        },
+    );
+}
+
+fn emit_summary_progress(app_handle: &AppHandle, video_id: &str, summary: &SummaryRecord) {
+    let _ = app_handle.emit(
+        "summary-progress",
+        SummaryProgressEvent {
+            video_id: video_id.to_string(),
+            summary: summary.clone(),
         },
     );
 }
@@ -1529,6 +1795,175 @@ fn emit_video_progress(app_handle: &AppHandle, video: &VideoRecord) {
             video: video.clone(),
         },
     );
+}
+
+fn summary_placeholder(
+    summary_id: &str,
+    video_id: &str,
+    source_kind: &str,
+    source_record_id: &str,
+    source_language: &str,
+    created_at: &str,
+    updated_at: &str,
+) -> SummaryRecord {
+    SummaryRecord {
+        id: summary_id.to_string(),
+        video_id: video_id.to_string(),
+        source_kind: source_kind.to_string(),
+        source_record_id: source_record_id.to_string(),
+        source_language: source_language.to_string(),
+        status: "running".to_string(),
+        output_text_path: None,
+        error_message: None,
+        text: String::new(),
+        created_at: created_at.to_string(),
+        updated_at: updated_at.to_string(),
+    }
+}
+
+fn failed_summary(
+    summary_id: &str,
+    video_id: &str,
+    source_kind: &str,
+    source_record_id: &str,
+    source_language: &str,
+    created_at: &str,
+    updated_at: &str,
+    error: String,
+) -> SummaryRecord {
+    SummaryRecord {
+        id: summary_id.to_string(),
+        video_id: video_id.to_string(),
+        source_kind: source_kind.to_string(),
+        source_record_id: source_record_id.to_string(),
+        source_language: source_language.to_string(),
+        status: "failed".to_string(),
+        output_text_path: None,
+        error_message: Some(error),
+        text: String::new(),
+        created_at: created_at.to_string(),
+        updated_at: updated_at.to_string(),
+    }
+}
+
+fn spawn_summary_job(
+    app_handle: AppHandle,
+    storage: Arc<Storage>,
+    video_id: String,
+    summary_id: String,
+    source_kind: String,
+    source_record_id: String,
+    source_language: String,
+    source_label: String,
+    source_text: String,
+    created_at: String,
+) {
+    thread::spawn(move || {
+        let config = match load_translation_config() {
+            Ok(value) => value,
+            Err(error) => {
+                let failed = failed_summary(
+                    &summary_id,
+                    &video_id,
+                    &source_kind,
+                    &source_record_id,
+                    &source_language,
+                    &created_at,
+                    &timestamp_now(),
+                    error,
+                );
+                let _ = storage.upsert_summary(&failed);
+                emit_summary_progress(&app_handle, &video_id, &failed);
+                return;
+            }
+        };
+
+        let client = match Client::builder()
+            .timeout(Duration::from_secs(TRANSLATION_REQUEST_TIMEOUT_SECS))
+            .build()
+        {
+            Ok(value) => value,
+            Err(error) => {
+                let failed = failed_summary(
+                    &summary_id,
+                    &video_id,
+                    &source_kind,
+                    &source_record_id,
+                    &source_language,
+                    &created_at,
+                    &timestamp_now(),
+                    format!("Failed to initialize Azure OpenAI client: {error}"),
+                );
+                let _ = storage.upsert_summary(&failed);
+                emit_summary_progress(&app_handle, &video_id, &failed);
+                return;
+            }
+        };
+
+        let summary_text = match summarize_text(
+            &client,
+            &config,
+            &source_label,
+            &source_language,
+            &source_text,
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                let failed = failed_summary(
+                    &summary_id,
+                    &video_id,
+                    &source_kind,
+                    &source_record_id,
+                    &source_language,
+                    &created_at,
+                    &timestamp_now(),
+                    error,
+                );
+                let _ = storage.upsert_summary(&failed);
+                emit_summary_progress(&app_handle, &video_id, &failed);
+                return;
+            }
+        };
+
+        let output_path = build_summary_path(
+            &storage,
+            &video_id,
+            &source_kind,
+            &source_language,
+            &created_at,
+        );
+        if let Err(error) = write_text_file(&output_path, &summary_text) {
+            let failed = failed_summary(
+                &summary_id,
+                &video_id,
+                &source_kind,
+                &source_record_id,
+                &source_language,
+                &created_at,
+                &timestamp_now(),
+                error,
+            );
+            let _ = storage.upsert_summary(&failed);
+            emit_summary_progress(&app_handle, &video_id, &failed);
+            return;
+        }
+
+        let completed = SummaryRecord {
+            id: summary_id,
+            video_id: video_id.clone(),
+            source_kind,
+            source_record_id,
+            source_language,
+            status: "completed".to_string(),
+            output_text_path: Some(output_path.to_string_lossy().to_string()),
+            error_message: None,
+            text: summary_text,
+            created_at,
+            updated_at: timestamp_now(),
+        };
+        let _ = storage.upsert_summary(&completed);
+        emit_summary_progress(&app_handle, &video_id, &completed);
+    });
 }
 
 fn spawn_translation_job(
@@ -1559,7 +1994,8 @@ fn spawn_translation_job(
                 );
                 let _ = storage.upsert_translation(&failed);
                 emit_translation_progress(&app_handle, &video_id, &failed);
-                let _ = update_video_status(&app_handle, &storage, &video_id, "failed", Some(error));
+                let _ =
+                    update_video_status(&app_handle, &storage, &video_id, "failed", Some(error));
                 return;
             }
         };
@@ -1600,7 +2036,8 @@ fn spawn_translation_job(
                 );
                 let _ = storage.upsert_translation(&failed);
                 emit_translation_progress(&app_handle, &video_id, &failed);
-                let _ = update_video_status(&app_handle, &storage, &video_id, "failed", Some(message));
+                let _ =
+                    update_video_status(&app_handle, &storage, &video_id, "failed", Some(message));
                 return;
             }
         };
@@ -1628,7 +2065,13 @@ fn spawn_translation_job(
                         );
                         let _ = storage.upsert_translation(&failed);
                         emit_translation_progress(&app_handle, &video_id, &failed);
-                        let _ = update_video_status(&app_handle, &storage, &video_id, "failed", Some(error));
+                        let _ = update_video_status(
+                            &app_handle,
+                            &storage,
+                            &video_id,
+                            "failed",
+                            Some(error),
+                        );
                         return;
                     }
 
@@ -1664,7 +2107,9 @@ fn spawn_translation_job(
                         &storage,
                         &video_id,
                         "failed",
-                        Some(format!("Transcript imported, but translation failed: {error}")),
+                        Some(format!(
+                            "Transcript imported, but translation failed: {error}"
+                        )),
                     );
                     return;
                 }
@@ -1708,7 +2153,13 @@ fn spawn_translation_job(
 
         let _ = storage.upsert_translation(&completed);
         emit_translation_progress(&app_handle, &video_id, &completed);
-        let _ = update_video_status(&app_handle, &storage, &video_id, "completed", Some(initial_note));
+        let _ = update_video_status(
+            &app_handle,
+            &storage,
+            &video_id,
+            "completed",
+            Some(initial_note),
+        );
     });
 }
 
@@ -1737,12 +2188,7 @@ fn spawn_import_job(
                 );
                 let _ = storage.upsert_video(&video);
                 emit_video_progress(&app_handle, &video);
-                let transcript = failure_transcript(
-                    &local_id,
-                    &created_at,
-                    &updated_at,
-                    error,
-                );
+                let transcript = failure_transcript(&local_id, &created_at, &updated_at, error);
                 let _ = storage.upsert_transcript(&transcript);
                 emit_transcript_progress(&app_handle, &local_id, &transcript);
                 let _ = storage.delete_translations_for_video(&local_id);
@@ -1832,16 +2278,19 @@ fn spawn_import_job(
                 );
                 let _ = storage.upsert_translation(&running);
                 emit_translation_progress(&app_handle, &local_id, &running);
-                spawn_translation_job(app_handle, storage, local_id, transcript, translation_id, note);
+                spawn_translation_job(
+                    app_handle,
+                    storage,
+                    local_id,
+                    transcript,
+                    translation_id,
+                    note,
+                );
             }
             Err(error) => {
                 let updated_at = timestamp_now();
-                let failed_transcript = failure_transcript(
-                    &local_id,
-                    &created_at,
-                    &updated_at,
-                    error.clone(),
-                );
+                let failed_transcript =
+                    failure_transcript(&local_id, &created_at, &updated_at, error.clone());
                 let _ = storage.upsert_transcript(&failed_transcript);
                 emit_transcript_progress(&app_handle, &local_id, &failed_transcript);
                 let failed_video = imported_video_record(
@@ -1917,6 +2366,22 @@ fn map_translation_row(row: &Row<'_>) -> rusqlite::Result<TranslationRecord> {
     })
 }
 
+fn map_summary_row(row: &Row<'_>) -> rusqlite::Result<SummaryRecord> {
+    Ok(SummaryRecord {
+        id: row.get(0)?,
+        video_id: row.get(1)?,
+        source_kind: row.get(2)?,
+        source_record_id: row.get(3)?,
+        source_language: row.get(4)?,
+        status: row.get(5)?,
+        output_text_path: row.get(6)?,
+        error_message: row.get(7)?,
+        text: String::new(),
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
+    })
+}
+
 #[tauri::command]
 fn list_videos(state: State<'_, AppState>) -> Result<Vec<VideoRecord>, String> {
     state.storage.list_videos()
@@ -1979,8 +2444,7 @@ fn import_video(
     }
 
     let extracted_video_id = extract_youtube_video_id(trimmed_url).ok_or_else(|| {
-        "Unsupported YouTube URL. Please use a standard watch, short, or youtu.be link."
-            .to_string()
+        "Unsupported YouTube URL. Please use a standard watch, short, or youtu.be link.".to_string()
     })?;
 
     if state
@@ -1993,7 +2457,7 @@ fn import_video(
 
     let created_at = timestamp_now();
     let local_id = Uuid::new_v4().to_string();
-        let initial_video = imported_video_record(
+    let initial_video = imported_video_record(
         &local_id,
         extracted_video_id.clone(),
         trimmed_url,
@@ -2024,6 +2488,93 @@ fn import_video(
     Ok(serde_json::json!({ "video": initial_video }))
 }
 
+#[tauri::command]
+fn generate_summaries(
+    video_id: String,
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let detail = state.storage.get_video_detail(&video_id)?;
+    let transcript = detail
+        .transcript
+        .ok_or_else(|| "Transcript is not ready yet.".to_string())?;
+
+    if transcript.fetch_status != "completed" || transcript.text.trim().is_empty() {
+        return Err("Transcript is not ready yet.".to_string());
+    }
+
+    state.storage.delete_summaries_for_video(&video_id)?;
+
+    let created_at = timestamp_now();
+    let transcript_summary_id = format!("summary-{video_id}-transcript");
+    let transcript_summary = summary_placeholder(
+        &transcript_summary_id,
+        &video_id,
+        "transcript",
+        &transcript.id,
+        &transcript.source_language,
+        &created_at,
+        &created_at,
+    );
+    state.storage.upsert_summary(&transcript_summary)?;
+    emit_summary_progress(&app_handle, &video_id, &transcript_summary);
+
+    let storage = Arc::clone(&state.storage);
+    spawn_summary_job(
+        app_handle.clone(),
+        Arc::clone(&storage),
+        video_id.clone(),
+        transcript_summary_id,
+        "transcript".to_string(),
+        transcript.id.clone(),
+        transcript.source_language.clone(),
+        "transcript".to_string(),
+        transcript.text.clone(),
+        created_at.clone(),
+    );
+
+    let transcript_language = normalize_language_tag(&transcript.source_language);
+    let translation = detail
+        .translations
+        .iter()
+        .find(|candidate| !candidate.text.trim().is_empty())
+        .cloned();
+
+    if let Some(translation) = translation {
+        let translation_language = normalize_language_tag(&translation.target_language);
+        if translation_language != transcript_language {
+            let translation_summary_id = format!("summary-{}", translation.id);
+            let translation_created_at = timestamp_now();
+            let translation_summary = summary_placeholder(
+                &translation_summary_id,
+                &video_id,
+                "translation",
+                &translation.id,
+                &translation.target_language,
+                &translation_created_at,
+                &translation_created_at,
+            );
+            state.storage.upsert_summary(&translation_summary)?;
+            emit_summary_progress(&app_handle, &video_id, &translation_summary);
+
+            spawn_summary_job(
+                app_handle,
+                storage,
+                video_id,
+                translation_summary_id,
+                "translation".to_string(),
+                translation.id,
+                translation.target_language,
+                "translation".to_string(),
+                translation.text,
+                translation_created_at,
+            );
+        }
+    }
+
+    Ok(())
+}
+
 pub fn run() {
     let storage = Storage::open().expect("failed to initialize local storage");
 
@@ -2035,6 +2586,7 @@ pub fn run() {
             list_videos,
             get_video_detail,
             import_video,
+            generate_summaries,
             update_video_playback_position,
             trash_video,
             restore_video,
@@ -2047,7 +2599,9 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{clean_vtt, extract_youtube_video_id, parse_vtt_timed_segments, split_text_for_translation};
+    use super::{
+        clean_vtt, extract_youtube_video_id, parse_vtt_timed_segments, split_text_for_translation,
+    };
 
     #[test]
     fn extracts_supported_youtube_urls() {

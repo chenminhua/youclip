@@ -57,10 +57,25 @@ export interface TranslationRecord {
   updated_at: string;
 }
 
+export interface SummaryRecord {
+  id: string;
+  video_id: string;
+  source_kind: "transcript" | "translation";
+  source_record_id: string;
+  source_language: string;
+  status: "pending" | "running" | "completed" | "failed";
+  output_text_path: string | null;
+  error_message: string | null;
+  text: string;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface VideoDetail {
   video: VideoRecord;
   transcript: TranscriptRecord | null;
   translations: TranslationRecord[];
+  summaries: SummaryRecord[];
 }
 
 export interface ImportVideoResponse {

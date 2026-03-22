@@ -106,7 +106,8 @@ input {
 .detail-content,
 .detail-tabs,
 .pane-body,
-.translations-stack {
+.translations-stack,
+.summary-pane {
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -140,6 +141,14 @@ input {
   align-items: flex-end;
   flex-direction: row;
   justify-content: flex-end;
+  gap: 8px;
+}
+
+.detail-header-actions .secondary-button {
+  padding: 8px 12px;
+  border-radius: 12px;
+  font-size: 0.78rem;
+  line-height: 1.1;
 }
 
 .detail-tabs {
@@ -445,6 +454,74 @@ input {
 
 .empty-state {
   color: rgba(245, 241, 232, 0.6);
+}
+
+.summary-pane {
+  min-height: 100%;
+}
+
+.summary-hero {
+  display: flex;
+  justify-content: center;
+  padding-top: 8px;
+}
+
+.summary-empty,
+.summary-loading {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 14px;
+  padding-top: 28px;
+  text-align: center;
+}
+
+.summary-spinner {
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  border: 3px solid rgba(244, 199, 109, 0.2);
+  border-top-color: #f4c76d;
+  animation: library-spin 800ms linear infinite;
+}
+
+.summary-card {
+  flex: 0 0 auto;
+}
+
+.summary-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.summary-card-header .eyebrow {
+  margin-bottom: 0;
+}
+
+.summary-language {
+  color: rgba(245, 241, 232, 0.58);
+  font-size: 0.8rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.summary-inline-loading {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 auto;
+  color: rgba(245, 241, 232, 0.72);
+  font-size: 0.9rem;
+}
+
+.summary-footer {
+  display: flex;
+  justify-content: center;
+  padding: 8px 0 4px;
 }
 
 .error-banner {
