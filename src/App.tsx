@@ -1,6 +1,46 @@
 import { FormEvent, useEffect, useState } from "react";
 import { getVideoDetail, importVideo, listVideos } from "./api";
-import type { VideoDetail, VideoRecord } from "./types";
+import type { TranscriptRecord, TranslationRecord, VideoDetail, VideoRecord } from "./types";
+
+interface TranslationProgressEvent {
+  video_id: string;
+  translation: TranslationRecord;
+}
+
+interface TranscriptProgressEvent {
+  video_id: string;
+  transcript: TranscriptRecord;
+}
+
+interface VideoProgressEvent {
+  video: VideoRecord;
+}
+
+function getErrorMessage(error: unknown): string {
+  if (typeof error === "string") {
+    return error;
+  }
+
+  if (error instanceof Error) {
+    return error.message;
+  }
+
+  return "Unknown error";
+}
+
+function mergeVideoRecord(records: VideoRecord[], incoming: VideoRecord): VideoRecord[] {
+  const nextRecords = [...records];
+  const existingIndex = nextRecords.findIndex((record) => record.id === incoming.id);
+
+  if (existingIndex >= 0) {
+    nextRecords[existingIndex] = incoming;
+  } else {
+    nextRecords.push(incoming);
+  }
+
+  nextRecords.sort((left, right) => Date.parse(right.updated_at) - Date.parse(left.updated_at));
+  return nextRecords;
+}
 
 function formatDuration(durationSeconds: number | null): string {
   if (!durationSeconds) {
@@ -96,18 +136,6 @@ export default function App() {
   }, [selectedVideoId]);
 
   useEffect(() => {
-    if (!selectedVideoId) {
-      return;
-    }
-
-    const intervalId = window.setInterval(() => {
-      void refreshSelectedVideo(selectedVideoId);
-    }, 2000);
-
-    return () => window.clearInterval(intervalId);
-  }, [selectedVideoId]);
-
-  useEffect(() => {
     if (!isImportModalOpen) {
       return;
     }
@@ -122,6 +150,92 @@ export default function App() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [isImportModalOpen, importing]);
 
+  useEffect(() => {
+    if (!("__TAURI_INTERNALS__" in window)) {
+      return;
+    }
+
+    const unlistenFns: Array<() => void> = [];
+
+    void (async () => {
+      const { listen } = await import("@tauri-apps/api/event");
+      const unlistenTranslation = await listen<TranslationProgressEvent>("translation-progress", (event) => {
+        const payload = event.payload;
+
+        setDetail((current) => {
+          if (!current || current.video.id !== payload.video_id) {
+            return current;
+          }
+
+          const nextTranslations = [...current.translations];
+          const existingIndex = nextTranslations.findIndex(
+            (translation) => translation.id === payload.translation.id
+          );
+
+          if (existingIndex >= 0) {
+            nextTranslations[existingIndex] = payload.translation;
+          } else {
+            nextTranslations.unshift(payload.translation);
+          }
+
+          return {
+            ...current,
+            translations: nextTranslations
+          };
+        });
+      });
+
+      const unlistenTranscript = await listen<TranscriptProgressEvent>("transcript-progress", (event) => {
+        const payload = event.payload;
+
+        setDetail((current) => {
+          if (!current || current.video.id !== payload.video_id) {
+            return current;
+          }
+
+          return {
+            ...current,
+            transcript: payload.transcript
+          };
+        });
+      });
+
+      const unlistenVideo = await listen<VideoProgressEvent>("video-progress", (event) => {
+        const payload = event.payload;
+
+        setVideos((current) => mergeVideoRecord(current, payload.video));
+        setDetail((current) => {
+          if (!current || current.video.id !== payload.video.id) {
+            return current;
+          }
+
+          return {
+            ...current,
+            video: payload.video
+          };
+        });
+      });
+
+      unlistenFns.push(unlistenTranslation, unlistenTranscript, unlistenVideo);
+    })();
+
+    return () => {
+      unlistenFns.forEach((unlisten) => unlisten());
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!error) {
+      return;
+    }
+
+    const timeoutId = window.setTimeout(() => {
+      setError(null);
+    }, 3200);
+
+    return () => window.clearTimeout(timeoutId);
+  }, [error]);
+
   async function bootstrap() {
     setLoading(true);
     setError(null);
@@ -131,7 +245,7 @@ export default function App() {
       setVideos(records);
       setSelectedVideoId((current) => current ?? records[0]?.id ?? null);
     } catch (bootstrapError) {
-      setError((bootstrapError as Error).message);
+      setError(getErrorMessage(bootstrapError));
     } finally {
       setLoading(false);
     }
@@ -142,17 +256,7 @@ export default function App() {
       const response = await getVideoDetail(videoId);
       setDetail(response);
     } catch (detailError) {
-      setError((detailError as Error).message);
-    }
-  }
-
-  async function refreshSelectedVideo(videoId: string) {
-    try {
-      const [records, response] = await Promise.all([listVideos(), getVideoDetail(videoId)]);
-      setVideos(records);
-      setDetail(response);
-    } catch (refreshError) {
-      setError((refreshError as Error).message);
+      setError(getErrorMessage(detailError));
     }
   }
 
@@ -168,11 +272,16 @@ export default function App() {
 
     try {
       const response = await importVideo(url.trim());
-      setVideos((current) => [response.video, ...current]);
+      setVideos((current) => mergeVideoRecord(current, response.video));
       setSelectedVideoId(response.video.id);
       closeImportModal();
     } catch (importError) {
-      setError((importError as Error).message);
+      const message = getErrorMessage(importError);
+      setError(message);
+
+      if (message === "This video already exist") {
+        closeImportModal();
+      }
     } finally {
       setImporting(false);
     }

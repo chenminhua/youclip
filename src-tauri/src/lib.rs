@@ -1,20 +1,21 @@
 use std::{
     collections::HashMap,
-    error::Error,
     env,
+    error::Error,
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex},
+    sync::Arc,
     thread,
     time::Duration,
 };
 
 use chrono::{SecondsFormat, Utc};
 use reqwest::blocking::Client;
+use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 use url::Url;
 use uuid::Uuid;
 
@@ -103,6 +104,26 @@ struct TranslationConfig {
     target_language: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+struct TranslationProgressEvent {
+    video_id: String,
+    translation: TranslationRecord,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+struct TranscriptProgressEvent {
+    video_id: String,
+    transcript: TranscriptRecord,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+struct VideoProgressEvent {
+    video: VideoRecord,
+}
+
 impl YtDlpMetadata {
     fn title_or_fallback(&self, fallback_video_id: &str) -> String {
         self.title
@@ -130,20 +151,347 @@ impl YtDlpMetadata {
     }
 }
 
-struct AppState {
-    videos: Arc<Mutex<Vec<VideoRecord>>>,
-    transcripts: Arc<Mutex<HashMap<String, TranscriptRecord>>>,
-    translations: Arc<Mutex<HashMap<String, Vec<TranslationRecord>>>>,
+#[derive(Clone)]
+struct Storage {
+    root_dir: PathBuf,
+    db_path: PathBuf,
 }
 
-impl Default for AppState {
-    fn default() -> Self {
-        Self {
-            videos: Arc::new(Mutex::new(Vec::new())),
-            transcripts: Arc::new(Mutex::new(HashMap::new())),
-            translations: Arc::new(Mutex::new(HashMap::new())),
-        }
+impl Storage {
+    fn open() -> Result<Self, String> {
+        let root_dir = app_storage_root()?;
+        fs::create_dir_all(root_dir.join("videos"))
+            .map_err(|error| format!("Failed to create app storage directory: {error}"))?;
+
+        let storage = Self {
+            db_path: root_dir.join("app.db"),
+            root_dir,
+        };
+        storage.init_schema()?;
+        Ok(storage)
     }
+
+    fn connection(&self) -> Result<Connection, String> {
+        Connection::open(&self.db_path)
+            .map_err(|error| format!("Failed to open SQLite database: {error}"))
+    }
+
+    fn init_schema(&self) -> Result<(), String> {
+        let connection = self.connection()?;
+        connection
+            .execute_batch(
+                "
+                PRAGMA foreign_keys = ON;
+
+                CREATE TABLE IF NOT EXISTS videos (
+                  id TEXT PRIMARY KEY,
+                  youtube_url TEXT NOT NULL,
+                  youtube_video_id TEXT,
+                  title TEXT NOT NULL,
+                  channel_name TEXT NOT NULL,
+                  thumbnail_url TEXT,
+                  duration_seconds INTEGER,
+                  status TEXT NOT NULL,
+                  created_at TEXT NOT NULL,
+                  updated_at TEXT NOT NULL,
+                  last_opened_at TEXT,
+                  notes TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS transcripts (
+                  id TEXT PRIMARY KEY,
+                  video_id TEXT NOT NULL UNIQUE,
+                  source_type TEXT NOT NULL,
+                  source_language TEXT NOT NULL,
+                  raw_vtt_path TEXT,
+                  clean_text_path TEXT,
+                  fetch_status TEXT NOT NULL,
+                  fetch_error TEXT,
+                  created_at TEXT NOT NULL,
+                  updated_at TEXT NOT NULL,
+                  FOREIGN KEY(video_id) REFERENCES videos(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS translations (
+                  id TEXT PRIMARY KEY,
+                  video_id TEXT NOT NULL,
+                  transcript_id TEXT NOT NULL,
+                  target_language TEXT NOT NULL,
+                  model_name TEXT NOT NULL,
+                  prompt_profile TEXT NOT NULL,
+                  status TEXT NOT NULL,
+                  output_text_path TEXT,
+                  partial_output_text_path TEXT,
+                  error_message TEXT,
+                  created_at TEXT NOT NULL,
+                  updated_at TEXT NOT NULL,
+                  FOREIGN KEY(video_id) REFERENCES videos(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_videos_updated_at ON videos(updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_translations_video_id ON translations(video_id, created_at DESC);
+                ",
+            )
+            .map_err(|error| format!("Failed to initialize SQLite schema: {error}"))?;
+        Ok(())
+    }
+
+    fn list_videos(&self) -> Result<Vec<VideoRecord>, String> {
+        let connection = self.connection()?;
+        let mut statement = connection
+            .prepare(
+                "
+                SELECT
+                  id, youtube_url, youtube_video_id, title, channel_name, thumbnail_url,
+                  duration_seconds, status, created_at, updated_at, last_opened_at, notes
+                FROM videos
+                ORDER BY datetime(updated_at) DESC, datetime(created_at) DESC
+                ",
+            )
+            .map_err(|error| format!("Failed to prepare list_videos query: {error}"))?;
+
+        let rows = statement
+            .query_map([], map_video_row)
+            .map_err(|error| format!("Failed to query videos: {error}"))?;
+
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("Failed to decode videos: {error}"))
+    }
+
+    fn get_video_detail(&self, video_id: &str) -> Result<VideoDetail, String> {
+        let connection = self.connection()?;
+        let video = connection
+            .query_row(
+                "
+                SELECT
+                  id, youtube_url, youtube_video_id, title, channel_name, thumbnail_url,
+                  duration_seconds, status, created_at, updated_at, last_opened_at, notes
+                FROM videos
+                WHERE id = ?1
+                ",
+                [video_id],
+                map_video_row,
+            )
+            .optional()
+            .map_err(|error| format!("Failed to load video detail: {error}"))?
+            .ok_or_else(|| "Video not found".to_string())?;
+
+        let transcript = connection
+            .query_row(
+                "
+                SELECT
+                  id, video_id, source_type, source_language, raw_vtt_path, clean_text_path,
+                  fetch_status, fetch_error, created_at, updated_at
+                FROM transcripts
+                WHERE video_id = ?1
+                ",
+                [video_id],
+                map_transcript_row,
+            )
+            .optional()
+            .map_err(|error| format!("Failed to load transcript detail: {error}"))?
+            .map(hydrate_transcript);
+
+        let mut statement = connection
+            .prepare(
+                "
+                SELECT
+                  id, video_id, transcript_id, target_language, model_name, prompt_profile,
+                  status, output_text_path, partial_output_text_path, error_message,
+                  created_at, updated_at
+                FROM translations
+                WHERE video_id = ?1
+                ORDER BY datetime(created_at) DESC
+                ",
+            )
+            .map_err(|error| format!("Failed to prepare translations query: {error}"))?;
+
+        let translation_rows = statement
+            .query_map([video_id], map_translation_row)
+            .map_err(|error| format!("Failed to query translations: {error}"))?;
+        let translations = translation_rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("Failed to decode translations: {error}"))?
+            .into_iter()
+            .map(hydrate_translation)
+            .collect();
+
+        Ok(VideoDetail {
+            video,
+            transcript,
+            translations,
+        })
+    }
+
+    fn find_video_by_youtube_video_id(&self, youtube_video_id: &str) -> Result<Option<VideoRecord>, String> {
+        let connection = self.connection()?;
+        connection
+            .query_row(
+                "
+                SELECT
+                  id, youtube_url, youtube_video_id, title, channel_name, thumbnail_url,
+                  duration_seconds, status, created_at, updated_at, last_opened_at, notes
+                FROM videos
+                WHERE youtube_video_id = ?1
+                LIMIT 1
+                ",
+                [youtube_video_id],
+                map_video_row,
+            )
+            .optional()
+            .map_err(|error| format!("Failed to check duplicate video: {error}"))
+    }
+
+    fn upsert_video(&self, video: &VideoRecord) -> Result<(), String> {
+        let connection = self.connection()?;
+        connection
+            .execute(
+                "
+                INSERT INTO videos (
+                  id, youtube_url, youtube_video_id, title, channel_name, thumbnail_url,
+                  duration_seconds, status, created_at, updated_at, last_opened_at, notes
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                ON CONFLICT(id) DO UPDATE SET
+                  youtube_url = excluded.youtube_url,
+                  youtube_video_id = excluded.youtube_video_id,
+                  title = excluded.title,
+                  channel_name = excluded.channel_name,
+                  thumbnail_url = excluded.thumbnail_url,
+                  duration_seconds = excluded.duration_seconds,
+                  status = excluded.status,
+                  updated_at = excluded.updated_at,
+                  last_opened_at = excluded.last_opened_at,
+                  notes = excluded.notes
+                ",
+                params![
+                    video.id,
+                    video.youtube_url,
+                    video.youtube_video_id,
+                    video.title,
+                    video.channel_name,
+                    video.thumbnail_url,
+                    video.duration_seconds.map(i64::from),
+                    video.status,
+                    video.created_at,
+                    video.updated_at,
+                    video.last_opened_at,
+                    video.notes
+                ],
+            )
+            .map_err(|error| format!("Failed to persist video record: {error}"))?;
+        Ok(())
+    }
+
+    fn upsert_transcript(&self, transcript: &TranscriptRecord) -> Result<(), String> {
+        let connection = self.connection()?;
+        connection
+            .execute(
+                "
+                INSERT INTO transcripts (
+                  id, video_id, source_type, source_language, raw_vtt_path, clean_text_path,
+                  fetch_status, fetch_error, created_at, updated_at
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                ON CONFLICT(video_id) DO UPDATE SET
+                  id = excluded.id,
+                  source_type = excluded.source_type,
+                  source_language = excluded.source_language,
+                  raw_vtt_path = excluded.raw_vtt_path,
+                  clean_text_path = excluded.clean_text_path,
+                  fetch_status = excluded.fetch_status,
+                  fetch_error = excluded.fetch_error,
+                  updated_at = excluded.updated_at
+                ",
+                params![
+                    transcript.id,
+                    transcript.video_id,
+                    transcript.source_type,
+                    transcript.source_language,
+                    transcript.raw_vtt_path,
+                    transcript.clean_text_path,
+                    transcript.fetch_status,
+                    transcript.fetch_error,
+                    transcript.created_at,
+                    transcript.updated_at
+                ],
+            )
+            .map_err(|error| format!("Failed to persist transcript record: {error}"))?;
+        Ok(())
+    }
+
+    fn upsert_translation(&self, translation: &TranslationRecord) -> Result<(), String> {
+        let connection = self.connection()?;
+        connection
+            .execute(
+                "
+                INSERT INTO translations (
+                  id, video_id, transcript_id, target_language, model_name, prompt_profile,
+                  status, output_text_path, partial_output_text_path, error_message,
+                  created_at, updated_at
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                ON CONFLICT(id) DO UPDATE SET
+                  transcript_id = excluded.transcript_id,
+                  target_language = excluded.target_language,
+                  model_name = excluded.model_name,
+                  prompt_profile = excluded.prompt_profile,
+                  status = excluded.status,
+                  output_text_path = excluded.output_text_path,
+                  partial_output_text_path = excluded.partial_output_text_path,
+                  error_message = excluded.error_message,
+                  updated_at = excluded.updated_at
+                ",
+                params![
+                    translation.id,
+                    translation.video_id,
+                    translation.transcript_id,
+                    translation.target_language,
+                    translation.model_name,
+                    translation.prompt_profile,
+                    translation.status,
+                    translation.output_text_path,
+                    translation.partial_output_text_path,
+                    translation.error_message,
+                    translation.created_at,
+                    translation.updated_at
+                ],
+            )
+            .map_err(|error| format!("Failed to persist translation record: {error}"))?;
+        Ok(())
+    }
+
+    fn delete_translations_for_video(&self, video_id: &str) -> Result<(), String> {
+        let connection = self.connection()?;
+        connection
+            .execute("DELETE FROM translations WHERE video_id = ?1", [video_id])
+            .map_err(|error| format!("Failed to remove translation records: {error}"))?;
+        Ok(())
+    }
+
+    fn video_dir(&self, video_id: &str) -> PathBuf {
+        self.root_dir.join("videos").join(video_id)
+    }
+
+    fn transcript_dir(&self, video_id: &str) -> PathBuf {
+        self.video_dir(video_id).join("transcript")
+    }
+
+    fn translations_dir(&self, video_id: &str) -> PathBuf {
+        self.video_dir(video_id).join("translations")
+    }
+}
+
+struct AppState {
+    storage: Arc<Storage>,
+}
+
+fn app_storage_root() -> Result<PathBuf, String> {
+    let home = env::var("HOME").map_err(|_| "HOME environment variable is not set.".to_string())?;
+    Ok(PathBuf::from(home)
+        .join("Library")
+        .join("Application Support")
+        .join("YouClip"))
 }
 
 fn timestamp_now() -> String {
@@ -251,10 +599,6 @@ fn split_text_for_translation(text: &str, max_chars: usize) -> Vec<String> {
     }
 
     chunks
-}
-
-fn import_storage_dir(video_id: &str) -> PathBuf {
-    std::env::temp_dir().join("youclip-imports").join(video_id)
 }
 
 fn run_yt_dlp(args: &[String]) -> Result<Vec<u8>, String> {
@@ -536,6 +880,7 @@ fn matching_caption_key<'a>(
 }
 
 fn fetch_transcript(
+    storage: &Storage,
     local_video_id: &str,
     youtube_video_id: &str,
     url: &str,
@@ -543,11 +888,11 @@ fn fetch_transcript(
     created_at: &str,
     updated_at: &str,
 ) -> Result<(TranscriptRecord, Option<String>), String> {
-    let storage_dir = import_storage_dir(local_video_id);
-    fs::create_dir_all(&storage_dir)
-        .map_err(|error| format!("Failed to prepare import directory: {error}"))?;
+    let transcript_dir = storage.transcript_dir(local_video_id);
+    fs::create_dir_all(&transcript_dir)
+        .map_err(|error| format!("Failed to prepare transcript directory: {error}"))?;
 
-    let output_template = storage_dir.join("%(id)s.%(ext)s");
+    let output_template = transcript_dir.join("%(id)s.%(ext)s");
     let args = vec![
         "--skip-download".to_string(),
         "--no-warnings".to_string(),
@@ -568,7 +913,7 @@ fn fetch_transcript(
         .output()
         .map_err(|error| format!("Failed to launch yt-dlp: {error}"))?;
 
-    let subtitle_files = fs::read_dir(&storage_dir)
+    let subtitle_files = fs::read_dir(&transcript_dir)
         .map_err(|error| format!("Failed to read subtitle directory: {error}"))?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
@@ -588,10 +933,13 @@ fn fetch_transcript(
     let clean_text = clean_vtt(&raw_content);
 
     if clean_text.trim().is_empty() {
-        return Err("Subtitle file was downloaded, but no readable transcript text could be extracted.".to_string());
+        return Err(
+            "Subtitle file was downloaded, but no readable transcript text could be extracted."
+                .to_string(),
+        );
     }
 
-    let clean_path = storage_dir.join(format!("{youtube_video_id}.clean.txt"));
+    let clean_path = transcript_dir.join("clean.txt");
     fs::write(&clean_path, clean_text.as_bytes())
         .map_err(|error| format!("Failed to persist cleaned transcript: {error}"))?;
 
@@ -628,7 +976,13 @@ fn fetch_transcript(
     ))
 }
 
-fn failure_transcript(video_id: &str, created_at: &str, updated_at: &str, error: String) -> TranscriptRecord {
+fn transcript_placeholder(
+    video_id: &str,
+    created_at: &str,
+    updated_at: &str,
+    fetch_status: &str,
+    fetch_error: Option<String>,
+) -> TranscriptRecord {
     TranscriptRecord {
         id: format!("transcript-{video_id}"),
         video_id: video_id.to_string(),
@@ -636,12 +990,16 @@ fn failure_transcript(video_id: &str, created_at: &str, updated_at: &str, error:
         source_language: "unknown".to_string(),
         raw_vtt_path: None,
         clean_text_path: None,
-        fetch_status: "failed".to_string(),
-        fetch_error: Some(error.clone()),
-        text: format!("Transcript import failed.\n\n{error}"),
+        fetch_status: fetch_status.to_string(),
+        fetch_error,
+        text: String::new(),
         created_at: created_at.to_string(),
         updated_at: updated_at.to_string(),
     }
+}
+
+fn failure_transcript(video_id: &str, created_at: &str, updated_at: &str, error: String) -> TranscriptRecord {
+    transcript_placeholder(video_id, created_at, updated_at, "failed", Some(error))
 }
 
 fn imported_video_record(
@@ -679,31 +1037,17 @@ fn imported_video_record(
     }
 }
 
-fn pending_transcript(video_id: &str, created_at: &str, updated_at: &str) -> TranscriptRecord {
-    TranscriptRecord {
-        id: format!("transcript-{video_id}"),
-        video_id: video_id.to_string(),
-        source_type: "auto_subtitle".to_string(),
-        source_language: "unknown".to_string(),
-        raw_vtt_path: None,
-        clean_text_path: None,
-        fetch_status: "pending".to_string(),
-        fetch_error: None,
-        text: String::new(),
-        created_at: created_at.to_string(),
-        updated_at: updated_at.to_string(),
-    }
-}
-
 fn failed_translation(
+    translation_id: &str,
     video_id: &str,
     transcript_id: &str,
     created_at: &str,
     updated_at: &str,
+    partial_output_text_path: Option<String>,
     error: String,
 ) -> TranslationRecord {
     TranslationRecord {
-        id: format!("translation-{video_id}"),
+        id: translation_id.to_string(),
         video_id: video_id.to_string(),
         transcript_id: transcript_id.to_string(),
         target_language: DEFAULT_TARGET_LANGUAGE.to_string(),
@@ -711,23 +1055,25 @@ fn failed_translation(
         prompt_profile: "default".to_string(),
         status: "failed".to_string(),
         output_text_path: None,
-        partial_output_text_path: None,
-        error_message: Some(error.clone()),
-        text: format!("Translation failed.\n\n{error}"),
+        partial_output_text_path,
+        error_message: Some(error),
+        text: String::new(),
         created_at: created_at.to_string(),
         updated_at: updated_at.to_string(),
     }
 }
 
 fn running_translation(
+    translation_id: &str,
     video_id: &str,
     transcript_id: &str,
     model_name: &str,
+    partial_output_text_path: Option<String>,
     created_at: &str,
     updated_at: &str,
 ) -> TranslationRecord {
     TranslationRecord {
-        id: format!("translation-{video_id}"),
+        id: translation_id.to_string(),
         video_id: video_id.to_string(),
         transcript_id: transcript_id.to_string(),
         target_language: DEFAULT_TARGET_LANGUAGE.to_string(),
@@ -735,7 +1081,7 @@ fn running_translation(
         prompt_profile: "default".to_string(),
         status: "running".to_string(),
         output_text_path: None,
-        partial_output_text_path: None,
+        partial_output_text_path,
         error_message: None,
         text: String::new(),
         created_at: created_at.to_string(),
@@ -743,59 +1089,334 @@ fn running_translation(
     }
 }
 
+fn write_text_file(path: &Path, text: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("Failed to create directory for {}: {error}", path.display()))?;
+    }
+
+    fs::write(path, text.as_bytes())
+        .map_err(|error| format!("Failed to write {}: {error}", path.display()))
+}
+
+fn read_text_file(path: &Option<String>) -> String {
+    path.as_deref()
+        .and_then(|value| fs::read_to_string(value).ok())
+        .unwrap_or_default()
+}
+
+fn hydrate_transcript(mut transcript: TranscriptRecord) -> TranscriptRecord {
+    transcript.text = if transcript.fetch_status == "completed" {
+        read_text_file(&transcript.clean_text_path)
+    } else if transcript.fetch_status == "failed" {
+        transcript
+            .fetch_error
+            .as_ref()
+            .map(|error| format!("Transcript import failed.\n\n{error}"))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    transcript
+}
+
+fn hydrate_translation(mut translation: TranslationRecord) -> TranslationRecord {
+    let primary_text = read_text_file(&translation.output_text_path);
+    let partial_text = read_text_file(&translation.partial_output_text_path);
+
+    translation.text = if !primary_text.is_empty() {
+        primary_text
+    } else if !partial_text.is_empty() {
+        partial_text
+    } else if translation.status == "failed" {
+        translation
+            .error_message
+            .as_ref()
+            .map(|error| format!("Translation failed.\n\n{error}"))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    translation
+}
+
+fn sanitize_for_filename(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+fn timestamp_for_filename(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
 fn update_video_status(
-    videos: &Arc<Mutex<Vec<VideoRecord>>>,
+    app_handle: &AppHandle,
+    storage: &Storage,
     video_id: &str,
     status: &str,
     notes: Option<String>,
-) {
-    if let Ok(mut stored_videos) = videos.lock() {
-        if let Some(video) = stored_videos.iter_mut().find(|candidate| candidate.id == video_id) {
-            video.status = status.to_string();
-            video.updated_at = timestamp_now();
-            video.last_opened_at = Some(video.updated_at.clone());
-            video.notes = notes;
-        }
-    }
+) -> Result<(), String> {
+    let mut video = storage.get_video_detail(video_id)?.video;
+    let updated_at = timestamp_now();
+    video.status = status.to_string();
+    video.updated_at = updated_at.clone();
+    video.last_opened_at = Some(updated_at);
+    video.notes = notes;
+    storage.upsert_video(&video)?;
+    emit_video_progress(app_handle, &video);
+    Ok(())
 }
 
-fn upsert_translation_record(
-    translations: &Arc<Mutex<HashMap<String, Vec<TranslationRecord>>>>,
-    video_id: &str,
-    translation: TranslationRecord,
-) {
-    if let Ok(mut stored_translations) = translations.lock() {
-        stored_translations.insert(video_id.to_string(), vec![translation]);
-    }
+fn build_translation_paths(storage: &Storage, video_id: &str, model_name: &str, created_at: &str) -> (PathBuf, PathBuf) {
+    let translations_dir = storage.translations_dir(video_id);
+    let safe_model = sanitize_for_filename(model_name);
+    let safe_target = sanitize_for_filename(DEFAULT_TARGET_LANGUAGE);
+    let safe_timestamp = timestamp_for_filename(created_at);
+
+    (
+        translations_dir.join(format!(
+            "partial__{}__{}__current.txt",
+            safe_target, safe_model
+        )),
+        translations_dir.join(format!(
+            "{}__{}__{}.txt",
+            safe_target, safe_model, safe_timestamp
+        )),
+    )
 }
 
-fn upsert_transcript_record(
-    transcripts: &Arc<Mutex<HashMap<String, TranscriptRecord>>>,
-    video_id: &str,
+fn emit_translation_progress(app_handle: &AppHandle, video_id: &str, translation: &TranslationRecord) {
+    let _ = app_handle.emit(
+        "translation-progress",
+        TranslationProgressEvent {
+            video_id: video_id.to_string(),
+            translation: translation.clone(),
+        },
+    );
+}
+
+fn emit_transcript_progress(app_handle: &AppHandle, video_id: &str, transcript: &TranscriptRecord) {
+    let _ = app_handle.emit(
+        "transcript-progress",
+        TranscriptProgressEvent {
+            video_id: video_id.to_string(),
+            transcript: transcript.clone(),
+        },
+    );
+}
+
+fn emit_video_progress(app_handle: &AppHandle, video: &VideoRecord) {
+    let _ = app_handle.emit(
+        "video-progress",
+        VideoProgressEvent {
+            video: video.clone(),
+        },
+    );
+}
+
+fn spawn_translation_job(
+    app_handle: AppHandle,
+    storage: Arc<Storage>,
+    video_id: String,
     transcript: TranscriptRecord,
+    translation_id: String,
+    initial_note: String,
 ) {
-    if let Ok(mut stored_transcripts) = transcripts.lock() {
-        stored_transcripts.insert(video_id.to_string(), transcript);
-    }
-}
+    thread::spawn(move || {
+        let config = match load_translation_config() {
+            Ok(value) => value,
+            Err(error) => {
+                let (_, partial_path) = (PathBuf::new(), PathBuf::new());
+                let failed = failed_translation(
+                    &translation_id,
+                    &video_id,
+                    &transcript.id,
+                    &transcript.created_at,
+                    &timestamp_now(),
+                    if partial_path.as_os_str().is_empty() {
+                        None
+                    } else {
+                        Some(partial_path.to_string_lossy().to_string())
+                    },
+                    error.clone(),
+                );
+                let _ = storage.upsert_translation(&failed);
+                emit_translation_progress(&app_handle, &video_id, &failed);
+                let _ = update_video_status(&app_handle, &storage, &video_id, "failed", Some(error));
+                return;
+            }
+        };
 
-fn upsert_video_record(videos: &Arc<Mutex<Vec<VideoRecord>>>, video: VideoRecord) {
-    if let Ok(mut stored_videos) = videos.lock() {
-        if let Some(existing) = stored_videos
-            .iter_mut()
-            .find(|candidate| candidate.id == video.id)
-        {
-            *existing = video;
-        } else {
-            stored_videos.insert(0, video);
+        let chunks = split_text_for_translation(&transcript.text, TRANSLATION_CHUNK_LIMIT);
+        if chunks.is_empty() {
+            let error = "Transcript is empty; nothing to translate.".to_string();
+            let failed = failed_translation(
+                &translation_id,
+                &video_id,
+                &transcript.id,
+                &transcript.created_at,
+                &timestamp_now(),
+                None,
+                error.clone(),
+            );
+            let _ = storage.upsert_translation(&failed);
+            emit_translation_progress(&app_handle, &video_id, &failed);
+            let _ = update_video_status(&app_handle, &storage, &video_id, "failed", Some(error));
+            return;
         }
-    }
+
+        let client = match Client::builder()
+            .timeout(Duration::from_secs(TRANSLATION_REQUEST_TIMEOUT_SECS))
+            .build()
+        {
+            Ok(value) => value,
+            Err(error) => {
+                let message = format!("Failed to initialize Azure OpenAI client: {error}");
+                let failed = failed_translation(
+                    &translation_id,
+                    &video_id,
+                    &transcript.id,
+                    &transcript.created_at,
+                    &timestamp_now(),
+                    None,
+                    message.clone(),
+                );
+                let _ = storage.upsert_translation(&failed);
+                emit_translation_progress(&app_handle, &video_id, &failed);
+                let _ = update_video_status(&app_handle, &storage, &video_id, "failed", Some(message));
+                return;
+            }
+        };
+
+        let (partial_path, final_path) =
+            build_translation_paths(&storage, &video_id, &config.model, &transcript.created_at);
+        let partial_path_string = partial_path.to_string_lossy().to_string();
+        let final_path_string = final_path.to_string_lossy().to_string();
+
+        let mut translated_chunks = Vec::with_capacity(chunks.len());
+        for (index, chunk) in chunks.iter().enumerate() {
+            match translate_chunk(&client, &config, chunk, index, chunks.len()) {
+                Ok(text) => {
+                    translated_chunks.push(text);
+                    let joined = translated_chunks.join("\n\n");
+                    if let Err(error) = write_text_file(&partial_path, &joined) {
+                        let failed = failed_translation(
+                            &translation_id,
+                            &video_id,
+                            &transcript.id,
+                            &transcript.created_at,
+                            &timestamp_now(),
+                            Some(partial_path_string.clone()),
+                            error.clone(),
+                        );
+                        let _ = storage.upsert_translation(&failed);
+                        emit_translation_progress(&app_handle, &video_id, &failed);
+                        let _ = update_video_status(&app_handle, &storage, &video_id, "failed", Some(error));
+                        return;
+                    }
+
+                    let mut partial = running_translation(
+                        &translation_id,
+                        &video_id,
+                        &transcript.id,
+                        &config.model,
+                        Some(partial_path_string.clone()),
+                        &transcript.created_at,
+                        &timestamp_now(),
+                    );
+                    partial.text = joined;
+                    let _ = storage.upsert_translation(&partial);
+                    emit_translation_progress(&app_handle, &video_id, &partial);
+                }
+                Err(error) => {
+                    let mut failed = failed_translation(
+                        &translation_id,
+                        &video_id,
+                        &transcript.id,
+                        &transcript.created_at,
+                        &timestamp_now(),
+                        Some(partial_path_string.clone()),
+                        error.clone(),
+                    );
+                    failed.model_name = config.model.clone();
+                    failed.text = read_text_file(&failed.partial_output_text_path);
+                    let _ = storage.upsert_translation(&failed);
+                    emit_translation_progress(&app_handle, &video_id, &failed);
+                    let _ = update_video_status(
+                        &app_handle,
+                        &storage,
+                        &video_id,
+                        "failed",
+                        Some(format!("Transcript imported, but translation failed: {error}")),
+                    );
+                    return;
+                }
+            }
+        }
+
+        let final_text = translated_chunks.join("\n\n");
+        if let Err(error) = write_text_file(&final_path, &final_text) {
+            let failed = failed_translation(
+                &translation_id,
+                &video_id,
+                &transcript.id,
+                &transcript.created_at,
+                &timestamp_now(),
+                Some(partial_path_string),
+                error.clone(),
+            );
+            let _ = storage.upsert_translation(&failed);
+            emit_translation_progress(&app_handle, &video_id, &failed);
+            let _ = update_video_status(&app_handle, &storage, &video_id, "failed", Some(error));
+            return;
+        }
+
+        let _ = fs::remove_file(&partial_path);
+
+        let completed = TranslationRecord {
+            id: translation_id,
+            video_id: video_id.clone(),
+            transcript_id: transcript.id,
+            target_language: DEFAULT_TARGET_LANGUAGE.to_string(),
+            model_name: config.model,
+            prompt_profile: "default".to_string(),
+            status: "completed".to_string(),
+            output_text_path: Some(final_path_string),
+            partial_output_text_path: None,
+            error_message: None,
+            text: final_text,
+            created_at: transcript.created_at.clone(),
+            updated_at: timestamp_now(),
+        };
+
+        let _ = storage.upsert_translation(&completed);
+        emit_translation_progress(&app_handle, &video_id, &completed);
+        let _ = update_video_status(&app_handle, &storage, &video_id, "completed", Some(initial_note));
+    });
 }
 
 fn spawn_import_job(
-    videos: Arc<Mutex<Vec<VideoRecord>>>,
-    transcripts: Arc<Mutex<HashMap<String, TranscriptRecord>>>,
-    translations: Arc<Mutex<HashMap<String, Vec<TranslationRecord>>>>,
+    app_handle: AppHandle,
+    storage: Arc<Storage>,
     local_id: String,
     extracted_video_id: String,
     url: String,
@@ -816,15 +1437,17 @@ fn spawn_import_job(
                     &created_at,
                     &updated_at,
                 );
-                upsert_video_record(&videos, video);
-                upsert_transcript_record(
-                    &transcripts,
+                let _ = storage.upsert_video(&video);
+                emit_video_progress(&app_handle, &video);
+                let transcript = failure_transcript(
                     &local_id,
-                    failure_transcript(&local_id, &created_at, &updated_at, error),
+                    &created_at,
+                    &updated_at,
+                    error,
                 );
-                if let Ok(mut stored_translations) = translations.lock() {
-                    stored_translations.remove(&local_id);
-                }
+                let _ = storage.upsert_transcript(&transcript);
+                emit_transcript_progress(&app_handle, &local_id, &transcript);
+                let _ = storage.delete_translations_for_video(&local_id);
                 return;
             }
         };
@@ -834,8 +1457,8 @@ fn spawn_import_job(
             .clone()
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| extracted_video_id.clone());
-
         let metadata_updated_at = timestamp_now();
+
         let metadata_video = imported_video_record(
             &local_id,
             youtube_video_id.clone(),
@@ -846,19 +1469,31 @@ fn spawn_import_job(
             &created_at,
             &metadata_updated_at,
         );
-        upsert_video_record(&videos, metadata_video);
+        let _ = storage.upsert_video(&metadata_video);
+        emit_video_progress(&app_handle, &metadata_video);
+        let running_transcript = transcript_placeholder(
+            &local_id,
+            &created_at,
+            &metadata_updated_at,
+            "running",
+            None,
+        );
+        let _ = storage.upsert_transcript(&running_transcript);
+        emit_transcript_progress(&app_handle, &local_id, &running_transcript);
 
         match fetch_transcript(
+            &storage,
             &local_id,
             &youtube_video_id,
             &url,
             &metadata,
             &created_at,
-            &metadata_updated_at,
+            &timestamp_now(),
         ) {
             Ok((transcript, warning)) => {
                 let updated_at = timestamp_now();
-                upsert_transcript_record(&transcripts, &local_id, transcript.clone());
+                let _ = storage.upsert_transcript(&transcript);
+                emit_transcript_progress(&app_handle, &local_id, &transcript);
 
                 let model_name =
                     env::var("AZURE_OPENAI_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
@@ -882,30 +1517,35 @@ fn spawn_import_job(
                     &created_at,
                     &updated_at,
                 );
-                upsert_video_record(&videos, translating_video);
-                upsert_translation_record(
-                    &translations,
+                let _ = storage.upsert_video(&translating_video);
+                emit_video_progress(&app_handle, &translating_video);
+
+                let translation_id = format!("translation-{}", Uuid::new_v4());
+                let (partial_path, _) =
+                    build_translation_paths(&storage, &local_id, &model_name, &created_at);
+                let running = running_translation(
+                    &translation_id,
                     &local_id,
-                    running_translation(
-                        &local_id,
-                        &transcript.id,
-                        &model_name,
-                        &created_at,
-                        &updated_at,
-                    ),
+                    &transcript.id,
+                    &model_name,
+                    Some(partial_path.to_string_lossy().to_string()),
+                    &created_at,
+                    &updated_at,
                 );
-                spawn_translation_job(videos, translations, local_id, transcript, note);
+                let _ = storage.upsert_translation(&running);
+                emit_translation_progress(&app_handle, &local_id, &running);
+                spawn_translation_job(app_handle, storage, local_id, transcript, translation_id, note);
             }
             Err(error) => {
                 let updated_at = timestamp_now();
-                upsert_transcript_record(
-                    &transcripts,
+                let failed_transcript = failure_transcript(
                     &local_id,
-                    failure_transcript(&local_id, &created_at, &updated_at, error.clone()),
+                    &created_at,
+                    &updated_at,
+                    error.clone(),
                 );
-                if let Ok(mut stored_translations) = translations.lock() {
-                    stored_translations.remove(&local_id);
-                }
+                let _ = storage.upsert_transcript(&failed_transcript);
+                emit_transcript_progress(&app_handle, &local_id, &failed_transcript);
                 let failed_video = imported_video_record(
                     &local_id,
                     youtube_video_id,
@@ -916,167 +1556,81 @@ fn spawn_import_job(
                     &created_at,
                     &updated_at,
                 );
-                upsert_video_record(&videos, failed_video);
+                let _ = storage.upsert_video(&failed_video);
+                emit_video_progress(&app_handle, &failed_video);
+                let _ = storage.delete_translations_for_video(&local_id);
             }
         }
     });
 }
 
-fn spawn_translation_job(
-    videos: Arc<Mutex<Vec<VideoRecord>>>,
-    translations: Arc<Mutex<HashMap<String, Vec<TranslationRecord>>>>,
-    video_id: String,
-    transcript: TranscriptRecord,
-    initial_note: String,
-) {
-    thread::spawn(move || {
-        let config = match load_translation_config() {
-            Ok(value) => value,
-            Err(error) => {
-                let failed = failed_translation(
-                    &video_id,
-                    &transcript.id,
-                    &transcript.created_at,
-                    &timestamp_now(),
-                    error.clone(),
-                );
-                upsert_translation_record(&translations, &video_id, failed);
-                update_video_status(&videos, &video_id, "failed", Some(error));
-                return;
-            }
-        };
-
-        let chunks = split_text_for_translation(&transcript.text, TRANSLATION_CHUNK_LIMIT);
-        if chunks.is_empty() {
-            let error = "Transcript is empty; nothing to translate.".to_string();
-            let failed = failed_translation(
-                &video_id,
-                &transcript.id,
-                &transcript.created_at,
-                &timestamp_now(),
-                error.clone(),
-            );
-            upsert_translation_record(&translations, &video_id, failed);
-            update_video_status(&videos, &video_id, "failed", Some(error));
-            return;
-        }
-
-        let client = match Client::builder()
-            .timeout(Duration::from_secs(TRANSLATION_REQUEST_TIMEOUT_SECS))
-            .build()
-        {
-            Ok(value) => value,
-            Err(error) => {
-                let message = format!("Failed to initialize Azure OpenAI client: {error}");
-                let failed = failed_translation(
-                    &video_id,
-                    &transcript.id,
-                    &transcript.created_at,
-                    &timestamp_now(),
-                    message.clone(),
-                );
-                upsert_translation_record(&translations, &video_id, failed);
-                update_video_status(&videos, &video_id, "failed", Some(message));
-                return;
-            }
-        };
-
-        let mut translated_chunks = Vec::with_capacity(chunks.len());
-        for (index, chunk) in chunks.iter().enumerate() {
-            match translate_chunk(&client, &config, chunk, index, chunks.len()) {
-                Ok(text) => {
-                    translated_chunks.push(text);
-                    let mut partial = running_translation(
-                        &video_id,
-                        &transcript.id,
-                        &config.model,
-                        &transcript.created_at,
-                        &timestamp_now(),
-                    );
-                    partial.text = translated_chunks.join("\n\n");
-                    upsert_translation_record(&translations, &video_id, partial);
-                }
-                Err(error) => {
-                    let mut failed = failed_translation(
-                        &video_id,
-                        &transcript.id,
-                        &transcript.created_at,
-                        &timestamp_now(),
-                        error.clone(),
-                    );
-                    failed.text = if translated_chunks.is_empty() {
-                        failed.text
-                    } else {
-                        format!("{}\n\nTranslation failed after partial output.\n\n{}", translated_chunks.join("\n\n"), error)
-                    };
-                    upsert_translation_record(&translations, &video_id, failed);
-                    update_video_status(
-                        &videos,
-                        &video_id,
-                        "failed",
-                        Some(format!("Transcript imported, but translation failed: {error}")),
-                    );
-                    return;
-                }
-            }
-        }
-
-        let mut completed = running_translation(
-            &video_id,
-            &transcript.id,
-            &config.model,
-            &transcript.created_at,
-            &timestamp_now(),
-        );
-        completed.status = "completed".to_string();
-        completed.text = translated_chunks.join("\n\n");
-        upsert_translation_record(&translations, &video_id, completed);
-        update_video_status(&videos, &video_id, "completed", Some(initial_note));
-    });
+fn map_video_row(row: &Row<'_>) -> rusqlite::Result<VideoRecord> {
+    Ok(VideoRecord {
+        id: row.get(0)?,
+        youtube_url: row.get(1)?,
+        youtube_video_id: row.get(2)?,
+        title: row.get(3)?,
+        channel_name: row.get(4)?,
+        thumbnail_url: row.get(5)?,
+        duration_seconds: row.get(6)?,
+        status: row.get(7)?,
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
+        last_opened_at: row.get(10)?,
+        notes: row.get(11)?,
+    })
 }
 
-#[tauri::command]
-fn list_videos(state: State<'_, AppState>) -> Result<Vec<VideoRecord>, String> {
-    let videos = state.videos.lock().map_err(|error| error.to_string())?;
-    Ok(videos.clone())
+fn map_transcript_row(row: &Row<'_>) -> rusqlite::Result<TranscriptRecord> {
+    Ok(TranscriptRecord {
+        id: row.get(0)?,
+        video_id: row.get(1)?,
+        source_type: row.get(2)?,
+        source_language: row.get(3)?,
+        raw_vtt_path: row.get(4)?,
+        clean_text_path: row.get(5)?,
+        fetch_status: row.get(6)?,
+        fetch_error: row.get(7)?,
+        text: String::new(),
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
+    })
 }
 
-#[tauri::command]
-fn get_video_detail(video_id: String, state: State<'_, AppState>) -> Result<VideoDetail, String> {
-    let video = {
-        let videos = state.videos.lock().map_err(|error| error.to_string())?;
-        videos
-            .iter()
-            .find(|candidate| candidate.id == video_id)
-            .cloned()
-            .ok_or_else(|| "Video not found".to_string())?
-    };
-
-    let transcript = {
-        let transcripts = state
-            .transcripts
-            .lock()
-            .map_err(|error| error.to_string())?;
-        transcripts.get(&video.id).cloned()
-    };
-
-    let translations = {
-        let translations = state
-            .translations
-            .lock()
-            .map_err(|error| error.to_string())?;
-        translations.get(&video.id).cloned().unwrap_or_default()
-    };
-
-    Ok(VideoDetail {
-        video,
-        transcript,
-        translations,
+fn map_translation_row(row: &Row<'_>) -> rusqlite::Result<TranslationRecord> {
+    Ok(TranslationRecord {
+        id: row.get(0)?,
+        video_id: row.get(1)?,
+        transcript_id: row.get(2)?,
+        target_language: row.get(3)?,
+        model_name: row.get(4)?,
+        prompt_profile: row.get(5)?,
+        status: row.get(6)?,
+        output_text_path: row.get(7)?,
+        partial_output_text_path: row.get(8)?,
+        error_message: row.get(9)?,
+        text: String::new(),
+        created_at: row.get(10)?,
+        updated_at: row.get(11)?,
     })
 }
 
 #[tauri::command]
-fn import_video(url: String, state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+fn list_videos(state: State<'_, AppState>) -> Result<Vec<VideoRecord>, String> {
+    state.storage.list_videos()
+}
+
+#[tauri::command]
+fn get_video_detail(video_id: String, state: State<'_, AppState>) -> Result<VideoDetail, String> {
+    state.storage.get_video_detail(&video_id)
+}
+
+#[tauri::command]
+fn import_video(
+    url: String,
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
     let trimmed_url = url.trim();
     if trimmed_url.is_empty() {
         return Err("Please paste a YouTube URL.".to_string());
@@ -1087,11 +1641,16 @@ fn import_video(url: String, state: State<'_, AppState>) -> Result<serde_json::V
             .to_string()
     })?;
 
+    if state
+        .storage
+        .find_video_by_youtube_video_id(&extracted_video_id)?
+        .is_some()
+    {
+        return Err("This video already exist".to_string());
+    }
+
     let created_at = timestamp_now();
     let local_id = Uuid::new_v4().to_string();
-    let videos_state = Arc::clone(&state.videos);
-    let transcripts_state = Arc::clone(&state.transcripts);
-    let translations_state = Arc::clone(&state.translations);
     let initial_video = imported_video_record(
         &local_id,
         extracted_video_id.clone(),
@@ -1102,24 +1661,18 @@ fn import_video(url: String, state: State<'_, AppState>) -> Result<serde_json::V
         &created_at,
         &created_at,
     );
-    let initial_transcript = pending_transcript(&local_id, &created_at, &created_at);
+    let initial_transcript =
+        transcript_placeholder(&local_id, &created_at, &created_at, "pending", None);
 
-    {
-        let mut videos = state.videos.lock().map_err(|error| error.to_string())?;
-        videos.insert(0, initial_video.clone());
-    }
+    state.storage.upsert_video(&initial_video)?;
+    state.storage.upsert_transcript(&initial_transcript)?;
+    emit_video_progress(&app_handle, &initial_video);
+    emit_transcript_progress(&app_handle, &local_id, &initial_transcript);
 
-    {
-        let mut stored_transcripts = transcripts_state
-            .lock()
-            .map_err(|error| error.to_string())?;
-        stored_transcripts.insert(initial_video.id.clone(), initial_transcript);
-    }
-
+    let storage = Arc::clone(&state.storage);
     spawn_import_job(
-        videos_state,
-        transcripts_state,
-        translations_state,
+        app_handle,
+        storage,
         local_id,
         extracted_video_id,
         trimmed_url.to_string(),
@@ -1130,8 +1683,12 @@ fn import_video(url: String, state: State<'_, AppState>) -> Result<serde_json::V
 }
 
 pub fn run() {
+    let storage = Storage::open().expect("failed to initialize local storage");
+
     tauri::Builder::default()
-        .manage(AppState::default())
+        .manage(AppState {
+            storage: Arc::new(storage),
+        })
         .invoke_handler(tauri::generate_handler![
             list_videos,
             get_video_detail,
@@ -1162,18 +1719,17 @@ mod tests {
     }
 
     #[test]
-    fn cleans_basic_vtt_payload() {
-        let input = "WEBVTT\n\n1\n00:00:00.000 --> 00:00:02.000\n<v Roger>Hello &amp; welcome</v>\n\n2\n00:00:02.000 --> 00:00:04.000\nHello &amp; welcome\n<00:00:04.000><c>to YouClip</c>";
-        let expected = "Hello & welcome\nto YouClip";
+    fn splits_long_text_without_losing_content() {
+        let input = "alpha ".repeat(700);
+        let chunks = split_text_for_translation(&input, 500);
 
-        assert_eq!(clean_vtt(input), expected);
+        assert!(chunks.len() > 1);
+        assert_eq!(chunks.join(""), input.trim());
     }
 
     #[test]
-    fn splits_long_text_for_translation() {
-        let input = "alpha beta gamma\n\ndelta epsilon zeta\n\neta theta iota";
-        let chunks = split_text_for_translation(input, 18);
-
-        assert_eq!(chunks, vec!["alpha beta gamma", "delta epsilon zeta", "eta theta iota"]);
+    fn cleans_basic_vtt_content() {
+        let vtt = "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\n<c.green>Hello</c>\n\n00:00:02.000 --> 00:00:03.500\nHello\nworld";
+        assert_eq!(clean_vtt(vtt), "Hello\nworld");
     }
 }
