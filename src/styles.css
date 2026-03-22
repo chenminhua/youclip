@@ -172,6 +172,7 @@ select {
 .detail-header-actions,
 .detail-content,
 .detail-tabs,
+.tab-panel-actions,
 .pane-body,
 .translations-stack,
 .summary-pane {
@@ -292,6 +293,18 @@ select {
 
 .text-input::placeholder {
   color: rgba(245, 241, 232, 0.45);
+}
+
+.checkbox-field {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: rgba(245, 241, 232, 0.86);
+}
+
+.checkbox-field input {
+  width: 16px;
+  height: 16px;
 }
 
 .primary-button,
@@ -442,6 +455,10 @@ select {
 .pane-body {
   min-height: 0;
   flex: 1;
+}
+
+.tab-panel-actions {
+  align-items: flex-end;
 }
 
 .document-card {

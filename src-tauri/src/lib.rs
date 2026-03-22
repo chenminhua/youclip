@@ -15,7 +15,7 @@ use reqwest::blocking::Client;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use url::Url;
 use uuid::Uuid;
 
@@ -81,6 +81,7 @@ struct TranslationRecord {
     partial_output_text_path: Option<String>,
     error_message: Option<String>,
     progress: Option<ProgressState>,
+    next_chunk_index: u32,
     word_count: Option<u32>,
     duration_ms: Option<u64>,
     text: String,
@@ -126,6 +127,7 @@ const TRANSCRIPT_PROGRESS_TOTAL_STEPS: u32 = 4;
 const TRANSLATION_CHUNK_LIMIT: usize = 2_000;
 const TRANSLATION_REQUEST_TIMEOUT_SECS: u64 = 120;
 const TRANSLATION_MAX_ATTEMPTS: usize = 2;
+const TRANSLATION_STALE_AFTER_SECS: i64 = 5 * 60;
 
 #[derive(Debug, Deserialize)]
 struct YtDlpMetadata {
@@ -316,6 +318,7 @@ impl Storage {
                   progress_current INTEGER,
                   progress_total INTEGER,
                   progress_label TEXT,
+                  next_chunk_index INTEGER NOT NULL DEFAULT 0,
                   word_count INTEGER,
                   duration_ms INTEGER,
                   created_at TEXT NOT NULL,
@@ -510,6 +513,10 @@ impl Storage {
                 "ALTER TABLE translations ADD COLUMN progress_label TEXT",
             ),
             (
+                "next_chunk_index",
+                "ALTER TABLE translations ADD COLUMN next_chunk_index INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
                 "word_count",
                 "ALTER TABLE translations ADD COLUMN word_count INTEGER",
             ),
@@ -701,8 +708,8 @@ impl Storage {
                 SELECT
                   id, video_id, transcript_id, target_language, model_name, prompt_profile,
                   status, output_text_path, partial_output_text_path, error_message,
-                  progress_current, progress_total, progress_label, word_count, duration_ms,
-                  created_at, updated_at
+                  progress_current, progress_total, progress_label, next_chunk_index,
+                  word_count, duration_ms, created_at, updated_at
                 FROM translations
                 WHERE video_id = ?1
                 ORDER BY datetime(created_at) DESC
@@ -876,10 +883,10 @@ impl Storage {
                 INSERT INTO translations (
                   id, video_id, transcript_id, target_language, model_name, prompt_profile,
                   status, output_text_path, partial_output_text_path, error_message,
-                  progress_current, progress_total, progress_label, word_count, duration_ms,
-                  created_at, updated_at
+                  progress_current, progress_total, progress_label, next_chunk_index,
+                  word_count, duration_ms, created_at, updated_at
                 )
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
                 ON CONFLICT(id) DO UPDATE SET
                   transcript_id = excluded.transcript_id,
                   target_language = excluded.target_language,
@@ -892,6 +899,7 @@ impl Storage {
                   progress_current = excluded.progress_current,
                   progress_total = excluded.progress_total,
                   progress_label = excluded.progress_label,
+                  next_chunk_index = excluded.next_chunk_index,
                   word_count = excluded.word_count,
                   duration_ms = excluded.duration_ms,
                   updated_at = excluded.updated_at
@@ -910,6 +918,7 @@ impl Storage {
                     translation.progress.as_ref().map(|value| value.current),
                     translation.progress.as_ref().map(|value| value.total),
                     translation.progress.as_ref().map(|value| value.label.clone()),
+                    i64::from(translation.next_chunk_index),
                     translation.word_count.map(i64::from),
                     translation.duration_ms.map(|value| value as i64),
                     translation.created_at,
@@ -926,6 +935,31 @@ impl Storage {
             .execute("DELETE FROM translations WHERE video_id = ?1", [video_id])
             .map_err(|error| format!("Failed to remove translation records: {error}"))?;
         Ok(())
+    }
+
+    fn list_incomplete_translations(&self) -> Result<Vec<TranslationRecord>, String> {
+        let connection = self.connection()?;
+        let mut statement = connection
+            .prepare(
+                "
+                SELECT
+                  id, video_id, transcript_id, target_language, model_name, prompt_profile,
+                  status, output_text_path, partial_output_text_path, error_message,
+                  progress_current, progress_total, progress_label, next_chunk_index,
+                  word_count, duration_ms, created_at, updated_at
+                FROM translations
+                WHERE status IN ('pending', 'running')
+                ORDER BY datetime(updated_at) DESC
+                ",
+            )
+            .map_err(|error| format!("Failed to prepare incomplete translations query: {error}"))?;
+
+        let rows = statement
+            .query_map([], map_translation_row)
+            .map_err(|error| format!("Failed to query incomplete translations: {error}"))?;
+
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("Failed to decode incomplete translations: {error}"))
     }
 
     fn upsert_summary(&self, summary: &SummaryRecord) -> Result<(), String> {
@@ -1073,6 +1107,12 @@ fn app_storage_root() -> Result<PathBuf, String> {
 
 fn timestamp_now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn translation_is_stale(updated_at: &str) -> bool {
+    chrono::DateTime::parse_from_rfc3339(updated_at)
+        .map(|timestamp| (Utc::now() - timestamp.with_timezone(&Utc)).num_seconds() >= TRANSLATION_STALE_AFTER_SECS)
+        .unwrap_or(false)
 }
 
 fn keychain_service_name(profile_id: &str) -> String {
@@ -2084,6 +2124,7 @@ fn failed_translation(
         partial_output_text_path,
         error_message: Some(error),
         progress,
+        next_chunk_index: 0,
         word_count: None,
         duration_ms: None,
         text: String::new(),
@@ -2114,6 +2155,7 @@ fn running_translation(
         partial_output_text_path,
         error_message: None,
         progress,
+        next_chunk_index: 0,
         word_count: None,
         duration_ms: None,
         text: String::new(),
@@ -2553,6 +2595,9 @@ fn spawn_translation_job(
     video_id: String,
     transcript: TranscriptRecord,
     translation_id: String,
+    translation_created_at: String,
+    start_chunk_index: usize,
+    existing_partial_text: String,
     initial_note: String,
 ) {
     thread::spawn(move || {
@@ -2565,7 +2610,7 @@ fn spawn_translation_job(
                     &video_id,
                     &transcript.id,
                     "Not configured",
-                    &transcript.created_at,
+                    &translation_created_at,
                     &timestamp_now(),
                     None,
                     Some(progress_state(0, 1, "Translation setup failed")),
@@ -2573,6 +2618,7 @@ fn spawn_translation_job(
                 );
                 let mut failed = failed;
                 failed.duration_ms = Some(started_at.elapsed().as_millis() as u64);
+                failed.next_chunk_index = start_chunk_index as u32;
                 let _ = storage.upsert_translation(&failed);
                 emit_translation_progress(&app_handle, &video_id, &failed);
                 let _ =
@@ -2589,7 +2635,7 @@ fn spawn_translation_job(
                 &video_id,
                 &transcript.id,
                 &config.model,
-                &transcript.created_at,
+                &translation_created_at,
                 &timestamp_now(),
                 None,
                 Some(progress_state(0, 1, "Translation failed")),
@@ -2597,6 +2643,7 @@ fn spawn_translation_job(
             );
             let mut failed = failed;
             failed.duration_ms = Some(started_at.elapsed().as_millis() as u64);
+            failed.next_chunk_index = start_chunk_index as u32;
             let _ = storage.upsert_translation(&failed);
             emit_translation_progress(&app_handle, &video_id, &failed);
             let _ = update_video_status(&app_handle, &storage, &video_id, "failed", Some(error));
@@ -2615,7 +2662,7 @@ fn spawn_translation_job(
                     &video_id,
                     &transcript.id,
                     &config.model,
-                    &transcript.created_at,
+                    &translation_created_at,
                     &timestamp_now(),
                     None,
                     Some(progress_state(0, chunks.len() as u32, "Translation setup failed")),
@@ -2623,6 +2670,7 @@ fn spawn_translation_job(
                 );
                 let mut failed = failed;
                 failed.duration_ms = Some(started_at.elapsed().as_millis() as u64);
+                failed.next_chunk_index = start_chunk_index as u32;
                 let _ = storage.upsert_translation(&failed);
                 emit_translation_progress(&app_handle, &video_id, &failed);
                 let _ =
@@ -2632,43 +2680,52 @@ fn spawn_translation_job(
         };
 
         let (partial_path, final_path) =
-            build_translation_paths(&storage, &video_id, &config.model, &transcript.created_at);
+            build_translation_paths(&storage, &video_id, &config.model, &translation_created_at);
         let partial_path_string = partial_path.to_string_lossy().to_string();
         let final_path_string = final_path.to_string_lossy().to_string();
-        let queued = running_translation(
+        let mut queued = running_translation(
             &translation_id,
             &video_id,
             &transcript.id,
             &config.model,
             Some(partial_path_string.clone()),
             Some(progress_state(
-                0,
+                start_chunk_index as u32,
                 chunks.len() as u32,
-                format!("Queued {} chunks", chunks.len()),
+                if start_chunk_index > 0 {
+                    format!("Resuming at chunk {} of {}", start_chunk_index + 1, chunks.len())
+                } else {
+                    format!("Queued {} chunks", chunks.len())
+                },
             )),
-            &transcript.created_at,
+            &translation_created_at,
             &timestamp_now(),
         );
+        queued.text = existing_partial_text.clone();
+        queued.next_chunk_index = start_chunk_index as u32;
         let _ = storage.upsert_translation(&queued);
         emit_translation_progress(&app_handle, &video_id, &queued);
 
-        let mut translated_chunks = Vec::with_capacity(chunks.len());
-        for (index, chunk) in chunks.iter().enumerate() {
+        let mut accumulated_text = existing_partial_text;
+        for (index, chunk) in chunks.iter().enumerate().skip(start_chunk_index) {
             match translate_chunk(&client, &config, chunk, index, chunks.len()) {
                 Ok(text) => {
-                    translated_chunks.push(text);
-                    let joined = translated_chunks.join("\n\n");
+                    let joined = if accumulated_text.is_empty() {
+                        text
+                    } else {
+                        format!("{accumulated_text}\n\n{text}")
+                    };
                     if let Err(error) = write_text_file(&partial_path, &joined) {
                         let failed = failed_translation(
                             &translation_id,
                             &video_id,
                             &transcript.id,
                             &config.model,
-                            &transcript.created_at,
+                            &translation_created_at,
                             &timestamp_now(),
                             Some(partial_path_string.clone()),
                             Some(progress_state(
-                                translated_chunks.len() as u32,
+                                (index + 1) as u32,
                                 chunks.len() as u32,
                                 "Saving partial translation failed",
                             )),
@@ -2676,6 +2733,7 @@ fn spawn_translation_job(
                         );
                         let mut failed = failed;
                         failed.duration_ms = Some(started_at.elapsed().as_millis() as u64);
+                        failed.next_chunk_index = (index + 1) as u32;
                         let _ = storage.upsert_translation(&failed);
                         emit_translation_progress(&app_handle, &video_id, &failed);
                         let _ = update_video_status(
@@ -2695,20 +2753,22 @@ fn spawn_translation_job(
                         &config.model,
                         Some(partial_path_string.clone()),
                         Some(progress_state(
-                            translated_chunks.len() as u32,
+                            (index + 1) as u32,
                             chunks.len() as u32,
                             format!(
                                 "Translated {} of {} chunks",
-                                translated_chunks.len(),
+                                index + 1,
                                 chunks.len()
                             ),
                         )),
-                        &transcript.created_at,
+                        &translation_created_at,
                         &timestamp_now(),
                     );
-                    partial.text = joined;
+                    partial.text = joined.clone();
+                    partial.next_chunk_index = (index + 1) as u32;
                     let _ = storage.upsert_translation(&partial);
                     emit_translation_progress(&app_handle, &video_id, &partial);
+                    accumulated_text = joined;
                 }
                 Err(error) => {
                     let mut failed = failed_translation(
@@ -2716,21 +2776,22 @@ fn spawn_translation_job(
                         &video_id,
                         &transcript.id,
                         &config.model,
-                        &transcript.created_at,
+                        &translation_created_at,
                         &timestamp_now(),
                         Some(partial_path_string.clone()),
                         Some(progress_state(
-                            translated_chunks.len() as u32,
+                            index as u32,
                             chunks.len() as u32,
                             format!(
                                 "Translation stopped at chunk {} of {}",
-                                translated_chunks.len() + 1,
+                                index + 1,
                                 chunks.len()
                             ),
                         )),
                         error.clone(),
                     );
                     failed.duration_ms = Some(started_at.elapsed().as_millis() as u64);
+                    failed.next_chunk_index = index as u32;
                     failed.text = read_text_file(&failed.partial_output_text_path);
                     let _ = storage.upsert_translation(&failed);
                     emit_translation_progress(&app_handle, &video_id, &failed);
@@ -2748,18 +2809,18 @@ fn spawn_translation_job(
             }
         }
 
-        let final_text = translated_chunks.join("\n\n");
+        let final_text = accumulated_text;
         if let Err(error) = write_text_file(&final_path, &final_text) {
             let failed = failed_translation(
                 &translation_id,
                 &video_id,
                 &transcript.id,
                 &config.model,
-                &transcript.created_at,
+                &translation_created_at,
                 &timestamp_now(),
                 Some(partial_path_string),
                 Some(progress_state(
-                    translated_chunks.len() as u32,
+                    chunks.len() as u32,
                     chunks.len() as u32,
                     "Finalizing translation failed",
                 )),
@@ -2767,6 +2828,7 @@ fn spawn_translation_job(
             );
             let mut failed = failed;
             failed.duration_ms = Some(started_at.elapsed().as_millis() as u64);
+            failed.next_chunk_index = chunks.len() as u32;
             let _ = storage.upsert_translation(&failed);
             emit_translation_progress(&app_handle, &video_id, &failed);
             let _ = update_video_status(&app_handle, &storage, &video_id, "failed", Some(error));
@@ -2791,10 +2853,11 @@ fn spawn_translation_job(
                 chunks.len() as u32,
                 "Translation ready",
             )),
+            next_chunk_index: chunks.len() as u32,
             word_count: Some(count_words(&final_text)),
             duration_ms: Some(started_at.elapsed().as_millis() as u64),
             text: final_text,
-            created_at: transcript.created_at.clone(),
+            created_at: translation_created_at,
             updated_at: timestamp_now(),
         };
 
@@ -2810,6 +2873,240 @@ fn spawn_translation_job(
     });
 }
 
+fn queue_translation_job(
+    app_handle: &AppHandle,
+    storage: &Arc<Storage>,
+    video_id: &str,
+    transcript: &TranscriptRecord,
+    note: String,
+) {
+    let translation_id = format!("translation-{}", Uuid::new_v4());
+    let translation_created_at = timestamp_now();
+    let model_name = load_translation_config(storage, "translation")
+        .map(|config| config.model)
+        .unwrap_or_else(|_| "Not configured".to_string());
+    let (partial_path, _) =
+        build_translation_paths(storage, video_id, &model_name, &translation_created_at);
+    let running = running_translation(
+        &translation_id,
+        video_id,
+        &transcript.id,
+        &model_name,
+        Some(partial_path.to_string_lossy().to_string()),
+        Some(progress_state(0, 1, "Preparing translation")),
+        &translation_created_at,
+        &translation_created_at,
+    );
+
+    let _ = storage.upsert_translation(&running);
+    emit_translation_progress(app_handle, video_id, &running);
+    let _ = update_video_status(app_handle, storage, video_id, "translating", Some(note.clone()));
+    spawn_translation_job(
+        app_handle.clone(),
+        Arc::clone(storage),
+        video_id.to_string(),
+        transcript.clone(),
+        translation_id,
+        translation_created_at,
+        0,
+        String::new(),
+        note,
+    );
+}
+
+fn mark_translation_interrupted(
+    app_handle: &AppHandle,
+    storage: &Arc<Storage>,
+    translation: &TranslationRecord,
+    note: &str,
+) {
+    let mut failed = translation.clone();
+    failed.status = "failed".to_string();
+    failed.error_message = Some(note.to_string());
+    failed.progress = Some(progress_state(
+        failed.next_chunk_index,
+        failed.progress.as_ref().map(|value| value.total).unwrap_or(1),
+        "Translation interrupted",
+    ));
+    failed.text = read_text_file(&failed.partial_output_text_path);
+    failed.updated_at = timestamp_now();
+    let _ = storage.upsert_translation(&failed);
+    emit_translation_progress(app_handle, &failed.video_id, &failed);
+    let _ = update_video_status(
+        app_handle,
+        storage,
+        &failed.video_id,
+        "transcript_ready",
+        Some(note.to_string()),
+    );
+}
+
+fn finalize_resumed_translation(
+    app_handle: &AppHandle,
+    storage: &Arc<Storage>,
+    translation: &TranslationRecord,
+    final_text: String,
+    note: String,
+) {
+    let final_path = build_translation_paths(
+        storage,
+        &translation.video_id,
+        &translation.model_name,
+        &translation.created_at,
+    )
+    .1;
+
+    if let Err(error) = write_text_file(&final_path, &final_text) {
+        mark_translation_interrupted(
+            app_handle,
+            storage,
+            translation,
+            &format!("Failed to finalize recovered translation: {error}"),
+        );
+        return;
+    }
+
+    if let Some(partial_path) = &translation.partial_output_text_path {
+        let _ = fs::remove_file(partial_path);
+    }
+
+    let completed = TranslationRecord {
+        id: translation.id.clone(),
+        video_id: translation.video_id.clone(),
+        transcript_id: translation.transcript_id.clone(),
+        target_language: translation.target_language.clone(),
+        model_name: translation.model_name.clone(),
+        prompt_profile: translation.prompt_profile.clone(),
+        status: "completed".to_string(),
+        output_text_path: Some(final_path.to_string_lossy().to_string()),
+        partial_output_text_path: None,
+        error_message: None,
+        progress: Some(progress_state(
+            translation.progress.as_ref().map(|value| value.total).unwrap_or(1),
+            translation.progress.as_ref().map(|value| value.total).unwrap_or(1),
+            "Translation ready",
+        )),
+        next_chunk_index: translation.progress.as_ref().map(|value| value.total).unwrap_or(1),
+        word_count: Some(count_words(&final_text)),
+        duration_ms: translation.duration_ms,
+        text: final_text,
+        created_at: translation.created_at.clone(),
+        updated_at: timestamp_now(),
+    };
+
+    let _ = storage.upsert_translation(&completed);
+    emit_translation_progress(app_handle, &completed.video_id, &completed);
+    let _ = update_video_status(app_handle, storage, &completed.video_id, "completed", Some(note));
+}
+
+fn resume_translation_from_checkpoint(
+    app_handle: &AppHandle,
+    storage: &Arc<Storage>,
+    translation: &TranslationRecord,
+    transcript: &TranscriptRecord,
+    note: String,
+) -> Result<(), String> {
+    load_translation_config(storage, "translation")?;
+
+    let chunks = split_text_for_translation(&transcript.text, TRANSLATION_CHUNK_LIMIT);
+    if chunks.is_empty() {
+        return Err("Translation interrupted because the transcript became empty.".to_string());
+    }
+
+    let partial_text = read_text_file(&translation.partial_output_text_path);
+    let mut start_chunk_index = translation.next_chunk_index.min(chunks.len() as u32) as usize;
+    if start_chunk_index > 0 && partial_text.trim().is_empty() {
+        start_chunk_index = 0;
+    }
+
+    if start_chunk_index >= chunks.len() {
+        finalize_resumed_translation(
+            app_handle,
+            storage,
+            translation,
+            partial_text,
+            "Recovered completed translation after app restart.".to_string(),
+        );
+        return Ok(());
+    }
+
+    let _ = update_video_status(
+        app_handle,
+        storage,
+        &translation.video_id,
+        "translating",
+        Some(note.clone()),
+    );
+    spawn_translation_job(
+        app_handle.clone(),
+        Arc::clone(storage),
+        translation.video_id.clone(),
+        transcript.clone(),
+        translation.id.clone(),
+        translation.created_at.clone(),
+        start_chunk_index,
+        partial_text,
+        note,
+    );
+
+    Ok(())
+}
+
+fn resume_incomplete_translations(app_handle: &AppHandle, storage: &Arc<Storage>) {
+    let incomplete = match storage.list_incomplete_translations() {
+        Ok(value) => value,
+        Err(_) => return,
+    };
+
+    for translation in incomplete {
+        let detail = match storage.get_video_detail(&translation.video_id) {
+            Ok(value) => value,
+            Err(_) => {
+                mark_translation_interrupted(
+                    app_handle,
+                    storage,
+                    &translation,
+                    "Translation interrupted because the video detail could not be reloaded.",
+                );
+                continue;
+            }
+        };
+
+        let Some(transcript) = detail.transcript else {
+            mark_translation_interrupted(
+                app_handle,
+                storage,
+                &translation,
+                "Translation interrupted because the transcript is no longer available.",
+            );
+            continue;
+        };
+
+        if transcript.id != translation.transcript_id
+            || transcript.fetch_status != "completed"
+            || transcript.text.trim().is_empty()
+        {
+            mark_translation_interrupted(
+                app_handle,
+                storage,
+                &translation,
+                "Translation interrupted because the transcript is not ready for recovery.",
+            );
+            continue;
+        }
+        let note = if translation_is_stale(&translation.updated_at) {
+            "Recovered stalled translation after app restart.".to_string()
+        } else {
+            "Recovered unfinished translation after app restart.".to_string()
+        };
+        if let Err(error) =
+            resume_translation_from_checkpoint(app_handle, storage, &translation, &transcript, note)
+        {
+            mark_translation_interrupted(app_handle, storage, &translation, &error);
+        }
+    }
+}
+
 fn spawn_import_job(
     app_handle: AppHandle,
     storage: Arc<Storage>,
@@ -2817,6 +3114,7 @@ fn spawn_import_job(
     extracted_video_id: String,
     url: String,
     created_at: String,
+    auto_translate: bool,
 ) {
     thread::spawn(move || {
         let metadata = match fetch_video_metadata(&url) {
@@ -2888,59 +3186,29 @@ fn spawn_import_job(
             &timestamp_now(),
         ) {
             Ok((transcript, warning)) => {
-                let updated_at = timestamp_now();
                 let _ = storage.upsert_transcript(&transcript);
                 emit_transcript_progress(&app_handle, &local_id, &transcript);
 
-                let model_name = load_translation_config(&storage, "translation")
-                    .map(|config| config.model)
-                    .unwrap_or_else(|_| "Not configured".to_string());
-                let note = match warning {
-                    Some(detail) => format!(
+                let note = match (auto_translate, warning) {
+                    (true, Some(detail)) => format!(
                         "Metadata and transcript imported. Translation running in background. Partial subtitle warning: {detail}"
                     ),
-                    None => {
+                    (true, None) => {
                         "Metadata and transcript imported. Translation running in background."
                             .to_string()
                     }
+                    (false, Some(detail)) => {
+                        format!("Metadata and transcript imported. Partial subtitle warning: {detail}")
+                    }
+                    (false, None) => "Metadata and transcript imported.".to_string(),
                 };
 
-                let translating_video = imported_video_record(
-                    &local_id,
-                    youtube_video_id,
-                    &url,
-                    Some(&metadata),
-                    "translating",
-                    Some(note.clone()),
-                    &created_at,
-                    &updated_at,
-                );
-                let _ = storage.upsert_video(&translating_video);
-                emit_video_progress(&app_handle, &translating_video);
-
-                let translation_id = format!("translation-{}", Uuid::new_v4());
-                let (partial_path, _) =
-                    build_translation_paths(&storage, &local_id, &model_name, &created_at);
-                let running = running_translation(
-                    &translation_id,
-                    &local_id,
-                    &transcript.id,
-                    &model_name,
-                    Some(partial_path.to_string_lossy().to_string()),
-                    Some(progress_state(0, 1, "Preparing translation")),
-                    &created_at,
-                    &updated_at,
-                );
-                let _ = storage.upsert_translation(&running);
-                emit_translation_progress(&app_handle, &local_id, &running);
-                spawn_translation_job(
-                    app_handle,
-                    storage,
-                    local_id,
-                    transcript,
-                    translation_id,
-                    note,
-                );
+                if auto_translate {
+                    queue_translation_job(&app_handle, &storage, &local_id, &transcript, note);
+                } else {
+                    let _ =
+                        update_video_status(&app_handle, &storage, &local_id, "transcript_ready", Some(note));
+                }
             }
             Err(error) => {
                 let updated_at = timestamp_now();
@@ -3033,11 +3301,12 @@ fn map_translation_row(row: &Row<'_>) -> rusqlite::Result<TranslationRecord> {
             }),
             _ => None,
         },
-        word_count: row.get(13)?,
-        duration_ms: row.get::<_, Option<i64>>(14)?.map(|value| value as u64),
+        next_chunk_index: row.get::<_, Option<i64>>(13)?.unwrap_or(0).max(0) as u32,
+        word_count: row.get(14)?,
+        duration_ms: row.get::<_, Option<i64>>(15)?.map(|value| value as u64),
         text: String::new(),
-        created_at: row.get(15)?,
-        updated_at: row.get(16)?,
+        created_at: row.get(16)?,
+        updated_at: row.get(17)?,
     })
 }
 
@@ -3123,6 +3392,7 @@ fn mark_video_new(video_id: String, state: State<'_, AppState>) -> Result<VideoR
 #[tauri::command]
 fn import_video(
     url: String,
+    auto_translate: bool,
     app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
@@ -3178,9 +3448,87 @@ fn import_video(
         extracted_video_id,
         trimmed_url.to_string(),
         created_at,
+        auto_translate,
     );
 
     Ok(serde_json::json!({ "video": initial_video }))
+}
+
+#[tauri::command]
+fn start_translation(
+    video_id: String,
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let detail = state.storage.get_video_detail(&video_id)?;
+    let transcript = detail
+        .transcript
+        .ok_or_else(|| "Transcript is not ready yet.".to_string())?;
+
+    if transcript.fetch_status != "completed" || transcript.text.trim().is_empty() {
+        return Err("Transcript is not ready yet.".to_string());
+    }
+
+    let stale_running: Vec<_> = detail
+        .translations
+        .iter()
+        .filter(|translation| {
+            (translation.status == "pending" || translation.status == "running")
+                && translation_is_stale(&translation.updated_at)
+        })
+        .cloned()
+        .collect();
+
+    let active_running = detail
+        .translations
+        .iter()
+        .any(|translation| {
+            (translation.status == "pending" || translation.status == "running")
+                && !translation_is_stale(&translation.updated_at)
+        });
+
+    if active_running {
+        return Err("Translation is already running.".to_string());
+    }
+
+    if let Some(resumable) = stale_running.first() {
+        for translation in stale_running.iter().skip(1) {
+            mark_translation_interrupted(
+                &app_handle,
+                &state.storage,
+                translation,
+                "Translation was superseded by a newer recovery attempt.",
+            );
+        }
+
+        resume_translation_from_checkpoint(
+            &app_handle,
+            &state.storage,
+            resumable,
+            &transcript,
+            "Resuming translation from the saved checkpoint.".to_string(),
+        )?;
+        return Ok(());
+    }
+
+    for translation in stale_running {
+        mark_translation_interrupted(
+            &app_handle,
+            &state.storage,
+            &translation,
+            "Translation was marked stale and stopped. Start it again to resume from the saved checkpoint.",
+        );
+    }
+
+    queue_translation_job(
+        &app_handle,
+        &state.storage,
+        &video_id,
+        &transcript,
+        "Translation running in background.".to_string(),
+    );
+
+    Ok(())
 }
 
 #[tauri::command]
@@ -3277,12 +3625,18 @@ pub fn run() {
         .manage(AppState {
             storage: Arc::new(storage),
         })
+        .setup(|app| {
+            let state = app.state::<AppState>();
+            resume_incomplete_translations(&app.handle().clone(), &state.storage);
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             get_app_settings,
             save_app_settings,
             list_videos,
             get_video_detail,
             import_video,
+            start_translation,
             generate_summaries,
             update_video_playback_position,
             trash_video,

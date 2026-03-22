@@ -71,7 +71,7 @@ export async function markVideoNew(videoId: string): Promise<VideoRecord> {
   return invokeIfAvailable<VideoRecord>("mark_video_new", { videoId });
 }
 
-export async function importVideo(url: string): Promise<ImportVideoResponse> {
+export async function importVideo(url: string, autoTranslate: boolean): Promise<ImportVideoResponse> {
   if (!("__TAURI_INTERNALS__" in window)) {
     const now = new Date().toISOString();
     return {
@@ -95,7 +95,15 @@ export async function importVideo(url: string): Promise<ImportVideoResponse> {
     };
   }
 
-  return invokeIfAvailable<ImportVideoResponse>("import_video", { url });
+  return invokeIfAvailable<ImportVideoResponse>("import_video", { url, autoTranslate });
+}
+
+export async function startTranslation(videoId: string): Promise<void> {
+  if (!("__TAURI_INTERNALS__" in window)) {
+    throw new Error("Tauri runtime unavailable");
+  }
+
+  return invokeIfAvailable<void>("start_translation", { videoId });
 }
 
 export async function generateSummaries(videoId: string): Promise<void> {

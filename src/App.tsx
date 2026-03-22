@@ -9,6 +9,7 @@ import {
   markVideoNew,
   restoreVideo,
   saveAppSettings,
+  startTranslation,
   trashVideo,
   updateVideoPlaybackPosition
 } from "./api";
@@ -419,8 +420,18 @@ function VideoPlayer({
   );
 }
 
-function isVideoProcessing(status: VideoRecord["status"]): boolean {
-  return status !== "completed" && status !== "failed";
+function isVideoProcessing(
+  video: VideoRecord,
+  summaryProcessingVideoIds: Set<string>,
+  summaryRequestVideoId: string | null
+): boolean {
+  return (
+    video.status === "pending" ||
+    video.status === "fetching_transcript" ||
+    video.status === "translating" ||
+    summaryProcessingVideoIds.has(video.id) ||
+    summaryRequestVideoId === video.id
+  );
 }
 
 function formatTranscriptText(text: string): string {
@@ -583,7 +594,12 @@ export default function App() {
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
   const [importing, setImporting] = useState(false);
+  const [importWithTranslation, setImportWithTranslation] = useState(true);
   const [summaryRequestVideoId, setSummaryRequestVideoId] = useState<string | null>(null);
+  const [translationRequestVideoId, setTranslationRequestVideoId] = useState<string | null>(null);
+  const [summaryStatusesByVideoId, setSummaryStatusesByVideoId] = useState<
+    Record<string, Record<string, SummaryRecord["status"]>>
+  >({});
   const [error, setError] = useState<string | null>(null);
   const [currentPlaybackSeconds, setCurrentPlaybackSeconds] = useState(0);
   const transcriptParagraphRefs = useRef<Array<HTMLParagraphElement | null>>([]);
@@ -704,6 +720,14 @@ export default function App() {
       const unlistenSummary = await listen<SummaryProgressEvent>("summary-progress", (event) => {
         const payload = event.payload;
 
+        setSummaryStatusesByVideoId((current) => ({
+          ...current,
+          [payload.video_id]: {
+            ...(current[payload.video_id] ?? {}),
+            [payload.summary.id]: payload.summary.status
+          }
+        }));
+
         setDetail((current) => {
           if (!current || current.video.id !== payload.video_id) {
             return current;
@@ -758,17 +782,28 @@ export default function App() {
   }, [detail?.video.id, detail?.video.playback_position_seconds]);
 
   useEffect(() => {
-    if (summaryRequestVideoId !== detail?.video.id) {
+    if (!summaryRequestVideoId) {
       return;
     }
 
-    const summaries = detail?.summaries ?? [];
-    if (summaries.some((summary) => summary.status === "running" || summary.status === "pending")) {
+    const statuses = Object.values(summaryStatusesByVideoId[summaryRequestVideoId] ?? {});
+    if (statuses.some((status) => status === "running" || status === "pending")) {
       return;
     }
 
     setSummaryRequestVideoId(null);
-  }, [detail?.summaries, detail?.video.id, summaryRequestVideoId]);
+  }, [summaryRequestVideoId, summaryStatusesByVideoId]);
+
+  useEffect(() => {
+    if (!detail) {
+      return;
+    }
+
+    setSummaryStatusesByVideoId((current) => ({
+      ...current,
+      [detail.video.id]: Object.fromEntries(detail.summaries.map((summary) => [summary.id, summary.status]))
+    }));
+  }, [detail]);
 
   function filterVideos(records: VideoRecord[], filter: LibraryFilter, query: string): VideoRecord[] {
     return records.filter((video) => {
@@ -936,7 +971,7 @@ export default function App() {
     setError(null);
 
     try {
-      const response = await importVideo(url.trim());
+      const response = await importVideo(url.trim(), importWithTranslation);
       setVideos((current) => mergeVideoRecord(current, response.video));
       setLibraryFilter("all");
       setSelectedVideoId(response.video.id);
@@ -955,12 +990,28 @@ export default function App() {
 
   function openImportModal() {
     setError(null);
+    setImportWithTranslation(true);
     setIsImportModalOpen(true);
   }
 
   function closeImportModal() {
     setIsImportModalOpen(false);
     setUrl("");
+    setImportWithTranslation(true);
+  }
+
+  async function handleStartTranslation(videoId: string) {
+    setError(null);
+    setTranslationRequestVideoId(videoId);
+
+    try {
+      await startTranslation(videoId);
+      setActiveTab("translation");
+    } catch (translationError) {
+      setError(getErrorMessage(translationError));
+    } finally {
+      setTranslationRequestVideoId((current) => (current === videoId ? null : current));
+    }
   }
 
   async function handleTrashVideo(videoId: string) {
@@ -1033,6 +1084,20 @@ export default function App() {
       translation,
       paragraphs: buildTranscriptParagraphs(translation.text)
     })) ?? [];
+  const transcriptIsPending =
+    detail?.transcript != null &&
+    detail.transcript.fetch_status !== "completed" &&
+    detail.transcript.fetch_status !== "failed";
+  const transcriptIsReady =
+    detail?.transcript?.fetch_status === "completed" && Boolean(detail.transcript.text.trim());
+  const translationIsRunning = detail?.translations.some(
+    (translation) => translation.status === "pending" || translation.status === "running"
+  ) ?? false;
+  const canStartTranslation =
+    Boolean(detail) &&
+    transcriptIsReady &&
+    !translationIsRunning &&
+    translationRequestVideoId !== detail?.video.id;
   const sortedSummaries = [...(detail?.summaries ?? [])].sort((left, right) => {
     if (left.source_kind !== right.source_kind) {
       return left.source_kind === "transcript" ? -1 : 1;
@@ -1048,6 +1113,11 @@ export default function App() {
   const summaryIsGenerating =
     detail?.video.id === summaryRequestVideoId ||
     sortedSummaries.some((summary) => summary.status === "running" || summary.status === "pending");
+  const summaryProcessingVideoIds = new Set(
+    Object.entries(summaryStatusesByVideoId)
+      .filter(([, statuses]) => Object.values(statuses).some((status) => status === "running" || status === "pending"))
+      .map(([videoId]) => videoId)
+  );
   const embedUrl = getEmbedUrl(detail?.video);
   transcriptParagraphRefs.current = transcriptParagraphs.map(
     (_, index) => transcriptParagraphRefs.current[index] ?? null
@@ -1389,7 +1459,9 @@ export default function App() {
             >
               <div className="library-item-header">
                 <strong className="library-item-title">{video.title}</strong>
-                {isVideoProcessing(video.status) ? <span className="library-item-spinner" aria-hidden="true" /> : null}
+                {isVideoProcessing(video, summaryProcessingVideoIds, summaryRequestVideoId) ? (
+                  <span className="library-item-spinner" aria-hidden="true" />
+                ) : null}
               </div>
               <div className="library-item-meta">
                 <span>{video.channel_name}</span>
@@ -1500,6 +1572,18 @@ export default function App() {
               )
             ) : activeTab === "translation" ? (
               <>
+                <div className="tab-panel-actions">
+                  <button
+                    className="primary-button"
+                    type="button"
+                    onClick={() => detail && void handleStartTranslation(detail.video.id)}
+                    disabled={!canStartTranslation}
+                  >
+                    {translationRequestVideoId === detail?.video.id || translationIsRunning
+                      ? "Translating..."
+                      : "Translate"}
+                  </button>
+                </div>
                 {translationParagraphs.length ? (
                   translationParagraphs.map((translation) => (
                     <article key={translation.translation.id} className="document-card reading-card">
@@ -1539,6 +1623,8 @@ export default function App() {
                       </div>
                     </article>
                   ))
+                ) : transcriptIsPending ? (
+                  <p className="empty-state">Waiting for the transcript to be completed.</p>
                 ) : (
                   <p className="empty-state">No translation variants yet.</p>
                 )}
@@ -1551,7 +1637,7 @@ export default function App() {
                       className="primary-button"
                       type="button"
                       onClick={() => detail && void handleGenerateSummaries(detail.video.id)}
-                      disabled={!detail || summaryIsGenerating}
+                      disabled={!detail || !transcriptIsReady || summaryIsGenerating}
                     >
                       {summaryIsGenerating ? "Generating..." : "Generate summary"}
                     </button>
@@ -1636,6 +1722,15 @@ export default function App() {
                 onChange={(event) => setUrl(event.target.value)}
                 autoFocus
               />
+              <label className="checkbox-field" htmlFor="import-translate">
+                <input
+                  id="import-translate"
+                  type="checkbox"
+                  checked={importWithTranslation}
+                  onChange={(event) => setImportWithTranslation(event.target.checked)}
+                />
+                <span>Translate after transcript is ready</span>
+              </label>
               <div className="modal-actions">
                 <button className="secondary-button" type="button" onClick={closeImportModal} disabled={importing}>
                   Cancel
