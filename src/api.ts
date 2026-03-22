@@ -25,6 +25,20 @@ export async function getVideoDetail(videoId: string): Promise<VideoDetail> {
   return invokeIfAvailable<VideoDetail>("get_video_detail", { videoId });
 }
 
+export async function updateVideoPlaybackPosition(
+  videoId: string,
+  playbackPositionSeconds: number
+): Promise<VideoRecord> {
+  if (!("__TAURI_INTERNALS__" in window)) {
+    throw new Error("Tauri runtime unavailable");
+  }
+
+  return invokeIfAvailable<VideoRecord>("update_video_playback_position", {
+    videoId,
+    playbackPositionSeconds
+  });
+}
+
 export async function importVideo(url: string): Promise<ImportVideoResponse> {
   if (!("__TAURI_INTERNALS__" in window)) {
     const now = new Date().toISOString();
@@ -37,6 +51,7 @@ export async function importVideo(url: string): Promise<ImportVideoResponse> {
         channel_name: "Tauri runtime unavailable",
         thumbnail_url: null,
         duration_seconds: null,
+        playback_position_seconds: 0,
         status: "failed",
         created_at: now,
         updated_at: now,

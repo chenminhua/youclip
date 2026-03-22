@@ -14,6 +14,7 @@ export interface VideoRecord {
   channel_name: string;
   thumbnail_url: string | null;
   duration_seconds: number | null;
+  playback_position_seconds: number;
   status: VideoStatus;
   created_at: string;
   updated_at: string;

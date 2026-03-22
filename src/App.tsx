@@ -1,5 +1,5 @@
-import { FormEvent, useEffect, useState } from "react";
-import { getVideoDetail, importVideo, listVideos } from "./api";
+import { FormEvent, useEffect, useRef, useState } from "react";
+import { getVideoDetail, importVideo, listVideos, updateVideoPlaybackPosition } from "./api";
 import type { TranscriptRecord, TranslationRecord, VideoDetail, VideoRecord } from "./types";
 
 interface TranslationProgressEvent {
@@ -57,7 +57,198 @@ function getEmbedUrl(video: VideoRecord | null | undefined): string | null {
     return null;
   }
 
-  return `https://www.youtube-nocookie.com/embed/${video.youtube_video_id}?rel=0`;
+  const params = new URLSearchParams({
+    rel: "0",
+    enablejsapi: "1",
+    playsinline: "1",
+    origin: window.location.origin
+  });
+
+  const startAt = Math.max(0, Math.floor(video.playback_position_seconds));
+  if (startAt > 0) {
+    params.set("start", startAt.toString());
+  }
+
+  return `https://www.youtube-nocookie.com/embed/${video.youtube_video_id}?${params.toString()}`;
+}
+
+interface VideoPlayerProps {
+  video: VideoRecord;
+  onPlaybackPositionChange: (video: VideoRecord) => void;
+  onError: (message: string) => void;
+}
+
+function VideoPlayer({ video, onPlaybackPositionChange, onError }: VideoPlayerProps) {
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const latestVideoRef = useRef(video);
+  const latestSavedPositionRef = useRef(video.playback_position_seconds);
+  const latestObservedPositionRef = useRef(video.playback_position_seconds);
+  const onPlaybackPositionChangeRef = useRef(onPlaybackPositionChange);
+  const onErrorRef = useRef(onError);
+  const saveInFlightRef = useRef(false);
+  const [playerSrc, setPlayerSrc] = useState(() => getEmbedUrl(video) ?? "");
+
+  latestVideoRef.current = video;
+  onPlaybackPositionChangeRef.current = onPlaybackPositionChange;
+  onErrorRef.current = onError;
+
+  useEffect(() => {
+    latestSavedPositionRef.current = video.playback_position_seconds;
+    latestObservedPositionRef.current = video.playback_position_seconds;
+  }, [video.id, video.playback_position_seconds]);
+
+  useEffect(() => {
+    setPlayerSrc(getEmbedUrl(video) ?? "");
+  }, [video.id]);
+
+  useEffect(() => {
+    const iframe = iframeRef.current;
+    if (!iframe || !video.youtube_video_id) {
+      return;
+    }
+
+    const postToPlayer = (payload: Record<string, unknown>) => {
+      iframe.contentWindow?.postMessage(JSON.stringify(payload), "https://www.youtube.com");
+      iframe.contentWindow?.postMessage(JSON.stringify(payload), "https://www.youtube-nocookie.com");
+    };
+
+    const saveProgress = async (nextSeconds?: number) => {
+      if (saveInFlightRef.current) {
+        return;
+      }
+
+      const activeVideo = latestVideoRef.current;
+      const currentSeconds = nextSeconds ?? latestObservedPositionRef.current ?? activeVideo.playback_position_seconds ?? 0;
+      const normalizedSeconds = Math.max(0, Math.floor(currentSeconds));
+
+      if (normalizedSeconds === latestSavedPositionRef.current) {
+        return;
+      }
+
+      saveInFlightRef.current = true;
+
+      try {
+        const updatedVideo = await updateVideoPlaybackPosition(activeVideo.id, normalizedSeconds);
+        latestSavedPositionRef.current = updatedVideo.playback_position_seconds;
+        onPlaybackPositionChangeRef.current(updatedVideo);
+      } catch (error) {
+        onErrorRef.current(getErrorMessage(error));
+      } finally {
+        saveInFlightRef.current = false;
+      }
+    };
+
+    let intervalId: number | null = null;
+
+    const startPolling = () => {
+      if (intervalId !== null) {
+        window.clearInterval(intervalId);
+      }
+
+      intervalId = window.setInterval(() => {
+        postToPlayer({ event: "command", func: "getCurrentTime", args: [] });
+        void saveProgress();
+      }, 5000);
+    };
+
+    const stopPolling = () => {
+      if (intervalId !== null) {
+        window.clearInterval(intervalId);
+        intervalId = null;
+      }
+    };
+
+    const handleMessage = (event: MessageEvent) => {
+      if (event.source !== iframe.contentWindow) {
+        return;
+      }
+
+      if (typeof event.origin !== "string" || !/^https:\/\/www\.youtube(-nocookie)?\.com$/.test(event.origin)) {
+        return;
+      }
+
+      let payload: unknown = event.data;
+      if (typeof payload === "string") {
+        try {
+          payload = JSON.parse(payload);
+        } catch {
+          return;
+        }
+      }
+
+      if (!payload || typeof payload !== "object") {
+        return;
+      }
+
+      const message = payload as {
+        event?: string;
+        info?: number | { currentTime?: number; playerState?: number };
+      };
+
+      if (message.event === "onReady") {
+        postToPlayer({ event: "command", func: "addEventListener", args: ["onStateChange"] });
+        postToPlayer({ event: "command", func: "getCurrentTime", args: [] });
+        return;
+      }
+
+      if (message.event === "onStateChange" && typeof message.info === "number") {
+        if (message.info === 1) {
+          startPolling();
+        } else if (message.info === 2) {
+          stopPolling();
+          postToPlayer({ event: "command", func: "getCurrentTime", args: [] });
+          void saveProgress();
+        } else if (message.info === 0) {
+          stopPolling();
+          latestObservedPositionRef.current = 0;
+          void saveProgress(0);
+        }
+        return;
+      }
+
+      if (message.event === "infoDelivery" && message.info && typeof message.info === "object") {
+        const currentTime = message.info.currentTime;
+        if (typeof currentTime === "number" && Number.isFinite(currentTime)) {
+          latestObservedPositionRef.current = currentTime;
+        }
+      }
+    };
+
+    const handleLoad = () => {
+      postToPlayer({ event: "listening", id: video.id, channel: "widget" });
+      postToPlayer({ event: "command", func: "addEventListener", args: ["onReady"] });
+      postToPlayer({ event: "command", func: "addEventListener", args: ["onStateChange"] });
+      postToPlayer({ event: "command", func: "getCurrentTime", args: [] });
+    };
+
+    const handleBeforeUnload = () => {
+      void saveProgress();
+    };
+
+    iframe.addEventListener("load", handleLoad);
+    window.addEventListener("message", handleMessage);
+    window.addEventListener("beforeunload", handleBeforeUnload);
+
+    return () => {
+      stopPolling();
+      iframe.removeEventListener("load", handleLoad);
+      window.removeEventListener("message", handleMessage);
+      window.removeEventListener("beforeunload", handleBeforeUnload);
+      void saveProgress(latestObservedPositionRef.current);
+    };
+  }, [video.id, video.youtube_video_id]);
+
+  return (
+    <iframe
+      ref={iframeRef}
+      className="video-embed"
+      src={playerSrc || undefined}
+      title={video.title || "YouTube video player"}
+      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+      referrerPolicy="strict-origin-when-cross-origin"
+      allowFullScreen
+    />
+  );
 }
 
 function isVideoProcessing(status: VideoRecord["status"]): boolean {
@@ -317,6 +508,20 @@ export default function App() {
   })) ?? [];
   const embedUrl = getEmbedUrl(detail?.video);
 
+  function handlePlaybackPositionChange(updatedVideo: VideoRecord) {
+    setVideos((current) => mergeVideoRecord(current, updatedVideo));
+    setDetail((current) => {
+      if (!current || current.video.id !== updatedVideo.id) {
+        return current;
+      }
+
+      return {
+        ...current,
+        video: updatedVideo
+      };
+    });
+  }
+
   return (
     <main className="app-shell">
       <section className="sidebar">
@@ -363,13 +568,11 @@ export default function App() {
       <section className="content-pane detail-pane">
         <div className="video-card">
           {embedUrl ? (
-            <iframe
-              className="video-embed"
-              src={embedUrl}
-              title={detail?.video.title ?? "YouTube video player"}
-              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
-              referrerPolicy="strict-origin-when-cross-origin"
-              allowFullScreen
+            <VideoPlayer
+              key={detail?.video.id}
+              video={detail!.video}
+              onPlaybackPositionChange={handlePlaybackPositionChange}
+              onError={(message) => setError(message)}
             />
           ) : (
             <div className="video-empty-state">
