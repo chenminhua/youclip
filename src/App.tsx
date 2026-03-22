@@ -15,6 +15,7 @@ import {
 import type {
   AppSettings,
   LlmProfile,
+  ProgressState,
   SummaryRecord,
   TimedTextSegment,
   TranscriptRecord,
@@ -44,6 +45,67 @@ interface VideoProgressEvent {
 interface SummaryProgressEvent {
   video_id: string;
   summary: SummaryRecord;
+}
+
+interface ProgressHeaderProps {
+  title: string;
+  progress: ProgressState | null | undefined;
+  status: "pending" | "running" | "completed" | "failed";
+  wordCount?: number | null;
+  durationMs?: number | null;
+  error?: string | null;
+}
+
+function ProgressHeader({ title, progress, status, wordCount, durationMs, error }: ProgressHeaderProps) {
+  if (status === "completed") {
+    return <CompletionMeta title={title} wordCount={wordCount} durationMs={durationMs} />;
+  }
+
+  const value = formatProgressValue(progress);
+  const isActive = status === "pending" || status === "running";
+
+  return (
+    <div className="progress-block" aria-live={isActive ? "polite" : undefined}>
+      <div className="progress-copy">
+        <span className="eyebrow">{title}</span>
+        <strong>{progress?.label ?? title}</strong>
+      </div>
+      {value ? (
+        <>
+          <div className="progress-meta">
+            <span>{value.percentage}%</span>
+            <span>{value.fraction}</span>
+          </div>
+          <div className="progress-track" aria-hidden="true">
+            <div className="progress-fill" style={{ width: `${value.percentage}%` }} />
+          </div>
+        </>
+      ) : null}
+      {error ? <p className="error-text progress-error">{error}</p> : null}
+    </div>
+  );
+}
+
+function CompletionMeta({
+  title,
+  wordCount,
+  durationMs
+}: {
+  title: string;
+  wordCount?: number | null;
+  durationMs?: number | null;
+}) {
+  const summary = formatCompletionSummary(wordCount, durationMs);
+  if (!summary) {
+    return null;
+  }
+
+  return (
+    <div className="completion-meta">
+      <span className="eyebrow">{title}</span>
+      <span>{summary}</span>
+    </div>
+  );
 }
 
 function getErrorMessage(error: unknown): string {
@@ -93,6 +155,54 @@ function formatDuration(durationSeconds: number | null): string {
   const minutes = Math.floor(durationSeconds / 60);
   const seconds = durationSeconds % 60;
   return `${minutes}:${seconds.toString().padStart(2, "0")}`;
+}
+
+function formatProgressValue(progress: ProgressState | null | undefined): {
+  ratio: number;
+  percentage: number;
+  fraction: string;
+} | null {
+  if (!progress || progress.total <= 0) {
+    return null;
+  }
+
+  const current = Math.max(0, Math.min(progress.current, progress.total));
+  const ratio = current / progress.total;
+  return {
+    ratio,
+    percentage: Math.round(ratio * 100),
+    fraction: `${current}/${progress.total}`
+  };
+}
+
+function formatDurationMs(durationMs: number | null | undefined): string | null {
+  if (durationMs === null || durationMs === undefined || durationMs < 0) {
+    return null;
+  }
+
+  if (durationMs < 1000) {
+    return `${durationMs}ms`;
+  }
+
+  const seconds = durationMs / 1000;
+  return seconds >= 10 ? `${seconds.toFixed(0)}s` : `${seconds.toFixed(1)}s`;
+}
+
+function formatCompletionSummary(
+  wordCount: number | null | undefined,
+  durationMs: number | null | undefined
+): string | null {
+  const parts: string[] = [];
+  if (typeof wordCount === "number") {
+    parts.push(`${wordCount} words`);
+  }
+
+  const durationLabel = formatDurationMs(durationMs);
+  if (durationLabel) {
+    parts.push(`in ${durationLabel}`);
+  }
+
+  return parts.length ? parts.join(" ") : null;
 }
 
 function getEmbedUrl(video: VideoRecord | null | undefined): string | null {
@@ -918,10 +1028,11 @@ export default function App() {
   const transcriptParagraphs = detail?.transcript
     ? buildTimedParagraphs(detail.transcript.timed_segments, detail.transcript.text, detail.transcript.id)
     : [];
-  const translationParagraphs = detail?.translations.map((translation) => ({
-    id: translation.id,
-    paragraphs: buildTranscriptParagraphs(translation.text)
-  })) ?? [];
+  const translationParagraphs =
+    detail?.translations.map((translation) => ({
+      translation,
+      paragraphs: buildTranscriptParagraphs(translation.text)
+    })) ?? [];
   const sortedSummaries = [...(detail?.summaries ?? [])].sort((left, right) => {
     if (left.source_kind !== right.source_kind) {
       return left.source_kind === "transcript" ? -1 : 1;
@@ -943,9 +1054,9 @@ export default function App() {
   );
   translationParagraphRefs.current = Object.fromEntries(
     translationParagraphs.map((translation) => [
-      translation.id,
+      translation.translation.id,
       translation.paragraphs.map(
-        (_, index) => translationParagraphRefs.current[translation.id]?.[index] ?? null
+        (_, index) => translationParagraphRefs.current[translation.translation.id]?.[index] ?? null
       )
     ])
   );
@@ -1353,6 +1464,14 @@ export default function App() {
             {activeTab === "transcript" ? (
               detail?.transcript ? (
                 <article className="document-card reading-card">
+                  <ProgressHeader
+                    title="Transcript"
+                    progress={detail.transcript.progress}
+                    status={detail.transcript.fetch_status}
+                    wordCount={detail.transcript.word_count}
+                    durationMs={detail.transcript.duration_ms}
+                    error={detail.transcript.fetch_status === "failed" ? detail.transcript.fetch_error : null}
+                  />
                   <div className="reading-card-toolbar">
                     <button
                       className="secondary-button jump-button"
@@ -1383,13 +1502,21 @@ export default function App() {
               <>
                 {translationParagraphs.length ? (
                   translationParagraphs.map((translation) => (
-                    <article key={translation.id} className="document-card reading-card">
+                    <article key={translation.translation.id} className="document-card reading-card">
+                      <ProgressHeader
+                        title="Translation"
+                        progress={translation.translation.progress}
+                        status={translation.translation.status}
+                        wordCount={translation.translation.word_count}
+                        durationMs={translation.translation.duration_ms}
+                        error={translation.translation.status === "failed" ? translation.translation.error_message : null}
+                      />
                       <div className="reading-card-toolbar">
                         <button
                           className="secondary-button jump-button"
                           type="button"
                           onClick={() =>
-                            scrollToTranslationPosition(translation.id, translation.paragraphs.length)
+                            scrollToTranslationPosition(translation.translation.id, translation.paragraphs.length)
                           }
                           disabled={!translation.paragraphs.length}
                         >
@@ -1399,11 +1526,11 @@ export default function App() {
                       <div className="reading-flow">
                         {translation.paragraphs.map((paragraph, index) => (
                           <p
-                            key={`${translation.id}-${index}`}
+                            key={`${translation.translation.id}-${index}`}
                             ref={(element) => {
-                              const refs = translationParagraphRefs.current[translation.id] ?? [];
+                              const refs = translationParagraphRefs.current[translation.translation.id] ?? [];
                               refs[index] = element;
-                              translationParagraphRefs.current[translation.id] = refs;
+                              translationParagraphRefs.current[translation.translation.id] = refs;
                             }}
                           >
                             {paragraph}

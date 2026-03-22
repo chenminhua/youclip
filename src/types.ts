@@ -35,6 +35,9 @@ export interface TranscriptRecord {
   clean_text_path: string | null;
   fetch_status: "pending" | "running" | "completed" | "failed";
   fetch_error: string | null;
+  progress: ProgressState | null;
+  word_count: number | null;
+  duration_ms: number | null;
   text: string;
   timed_segments: TimedTextSegment[];
   created_at: string;
@@ -52,6 +55,9 @@ export interface TranslationRecord {
   output_text_path: string | null;
   partial_output_text_path: string | null;
   error_message: string | null;
+  progress: ProgressState | null;
+  word_count: number | null;
+  duration_ms: number | null;
   text: string;
   created_at: string;
   updated_at: string;
@@ -100,4 +106,10 @@ export interface TimedTextSegment {
   start_seconds: number;
   end_seconds: number;
   text: string;
+}
+
+export interface ProgressState {
+  current: number;
+  total: number;
+  label: string;
 }
