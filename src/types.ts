@@ -32,6 +32,7 @@ export interface TranscriptRecord {
   fetch_status: "pending" | "running" | "completed" | "failed";
   fetch_error: string | null;
   text: string;
+  timed_segments: TimedTextSegment[];
   created_at: string;
   updated_at: string;
 }
@@ -60,4 +61,10 @@ export interface VideoDetail {
 
 export interface ImportVideoResponse {
   video: VideoRecord;
+}
+
+export interface TimedTextSegment {
+  start_seconds: number;
+  end_seconds: number;
+  text: string;
 }

@@ -49,6 +49,7 @@ struct TranscriptRecord {
     fetch_status: String,
     fetch_error: Option<String>,
     text: String,
+    timed_segments: Vec<TimedTextSegment>,
     created_at: String,
     updated_at: String,
 }
@@ -77,6 +78,14 @@ struct VideoDetail {
     video: VideoRecord,
     transcript: Option<TranscriptRecord>,
     translations: Vec<TranslationRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+struct TimedTextSegment {
+    start_seconds: u32,
+    end_seconds: u32,
+    text: String,
 }
 
 const DEFAULT_BASE_URL: &str = "https://stanai2.openai.azure.com/openai/v1/";
@@ -893,6 +902,144 @@ fn decode_html_entities(text: &str) -> String {
         .replace("&#39;", "'")
 }
 
+fn parse_vtt_timestamp(raw: &str) -> Option<u32> {
+    let parts = raw
+        .trim()
+        .split([':', '.'])
+        .map(str::trim)
+        .collect::<Vec<_>>();
+
+    let (hours, minutes, seconds, millis) = match parts.as_slice() {
+        [hours, minutes, seconds, millis] => (
+            hours.parse::<u32>().ok()?,
+            minutes.parse::<u32>().ok()?,
+            seconds.parse::<u32>().ok()?,
+            millis.parse::<u32>().ok()?,
+        ),
+        [minutes, seconds, millis] => (
+            0,
+            minutes.parse::<u32>().ok()?,
+            seconds.parse::<u32>().ok()?,
+            millis.parse::<u32>().ok()?,
+        ),
+        _ => return None,
+    };
+
+    Some(hours * 3600 + minutes * 60 + seconds + u32::from(millis >= 500))
+}
+
+fn normalize_caption_line(raw_line: &str) -> String {
+    let plain = decode_html_entities(&strip_html_tags(raw_line.trim()));
+    plain.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn parse_vtt_timed_segments(content: &str) -> Vec<TimedTextSegment> {
+    let mut segments = Vec::new();
+    let mut active_start = None;
+    let mut active_end = None;
+    let mut active_lines = Vec::new();
+
+    let flush_segment = |segments: &mut Vec<TimedTextSegment>,
+                         active_start: &mut Option<u32>,
+                         active_end: &mut Option<u32>,
+                         active_lines: &mut Vec<String>| {
+        let Some(start_seconds) = *active_start else {
+            active_lines.clear();
+            *active_end = None;
+            return;
+        };
+
+        let text = active_lines.join(" ").trim().to_string();
+        let end_seconds = active_end.unwrap_or(start_seconds).max(start_seconds);
+
+        active_lines.clear();
+        *active_start = None;
+        *active_end = None;
+
+        if text.is_empty() {
+            return;
+        }
+
+        if segments
+            .last()
+            .is_some_and(|last| last.text == text && last.start_seconds == start_seconds)
+        {
+            return;
+        }
+
+        segments.push(TimedTextSegment {
+            start_seconds,
+            end_seconds,
+            text,
+        });
+    };
+
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+
+        if trimmed.is_empty() {
+            flush_segment(
+                &mut segments,
+                &mut active_start,
+                &mut active_end,
+                &mut active_lines,
+            );
+            continue;
+        }
+
+        if trimmed == "WEBVTT"
+            || trimmed.starts_with("Kind:")
+            || trimmed.starts_with("Language:")
+            || trimmed.starts_with("NOTE")
+            || trimmed.starts_with("STYLE")
+            || trimmed.starts_with("REGION")
+        {
+            continue;
+        }
+
+        if trimmed.contains("-->") {
+            flush_segment(
+                &mut segments,
+                &mut active_start,
+                &mut active_end,
+                &mut active_lines,
+            );
+
+            let mut parts = trimmed.split("-->");
+            active_start = parts.next().and_then(parse_vtt_timestamp);
+            active_end = parts
+                .next()
+                .and_then(|value| value.split_whitespace().next())
+                .and_then(parse_vtt_timestamp);
+            continue;
+        }
+
+        if active_start.is_none() || trimmed.chars().all(|character| character.is_ascii_digit()) {
+            continue;
+        }
+
+        let normalized = normalize_caption_line(trimmed);
+        if normalized.is_empty() {
+            continue;
+        }
+
+        if active_lines.last().is_some_and(|last| last == &normalized) {
+            continue;
+        }
+
+        active_lines.push(normalized);
+    }
+
+    flush_segment(
+        &mut segments,
+        &mut active_start,
+        &mut active_end,
+        &mut active_lines,
+    );
+
+    segments
+}
+
 fn clean_vtt(content: &str) -> String {
     let mut lines = Vec::new();
 
@@ -911,8 +1058,7 @@ fn clean_vtt(content: &str) -> String {
             continue;
         }
 
-        let plain = decode_html_entities(&strip_html_tags(trimmed));
-        let normalized = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+        let normalized = normalize_caption_line(trimmed);
 
         if normalized.is_empty() {
             continue;
@@ -1030,6 +1176,7 @@ fn fetch_transcript(
             fetch_status: "completed".to_string(),
             fetch_error: warning.clone(),
             text: clean_text,
+            timed_segments: parse_vtt_timed_segments(&raw_content),
             created_at: created_at.to_string(),
             updated_at: updated_at.to_string(),
         },
@@ -1054,6 +1201,7 @@ fn transcript_placeholder(
         fetch_status: fetch_status.to_string(),
         fetch_error,
         text: String::new(),
+        timed_segments: Vec::new(),
         created_at: created_at.to_string(),
         updated_at: updated_at.to_string(),
     }
@@ -1179,6 +1327,15 @@ fn hydrate_transcript(mut transcript: TranscriptRecord) -> TranscriptRecord {
     } else {
         String::new()
     };
+
+    if transcript.fetch_status == "completed" && transcript.timed_segments.is_empty() {
+        transcript.timed_segments = transcript
+            .raw_vtt_path
+            .as_deref()
+            .and_then(|path| fs::read_to_string(path).ok())
+            .map(|content| parse_vtt_timed_segments(&content))
+            .unwrap_or_default();
+    }
 
     transcript
 }
@@ -1655,6 +1812,7 @@ fn map_transcript_row(row: &Row<'_>) -> rusqlite::Result<TranscriptRecord> {
         fetch_status: row.get(6)?,
         fetch_error: row.get(7)?,
         text: String::new(),
+        timed_segments: Vec::new(),
         created_at: row.get(8)?,
         updated_at: row.get(9)?,
     })
@@ -1775,7 +1933,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{clean_vtt, extract_youtube_video_id, split_text_for_translation};
+    use super::{clean_vtt, extract_youtube_video_id, parse_vtt_timed_segments, split_text_for_translation};
 
     #[test]
     fn extracts_supported_youtube_urls() {
@@ -1806,5 +1964,19 @@ mod tests {
     fn cleans_basic_vtt_content() {
         let vtt = "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\n<c.green>Hello</c>\n\n00:00:02.000 --> 00:00:03.500\nHello\nworld";
         assert_eq!(clean_vtt(vtt), "Hello\nworld");
+    }
+
+    #[test]
+    fn parses_basic_vtt_timed_segments() {
+        let vtt = "WEBVTT\n\n00:00:00.200 --> 00:00:01.700 align:start\n<c.green>Hello</c>\nthere\n\n00:00:03.000 --> 00:00:04.000\nworld\n";
+        let segments = parse_vtt_timed_segments(vtt);
+
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0].start_seconds, 0);
+        assert_eq!(segments[0].end_seconds, 2);
+        assert_eq!(segments[0].text, "Hello there");
+        assert_eq!(segments[1].start_seconds, 3);
+        assert_eq!(segments[1].end_seconds, 4);
+        assert_eq!(segments[1].text, "world");
     }
 }

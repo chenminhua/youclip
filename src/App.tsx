@@ -1,6 +1,6 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { getVideoDetail, importVideo, listVideos, updateVideoPlaybackPosition } from "./api";
-import type { TranscriptRecord, TranslationRecord, VideoDetail, VideoRecord } from "./types";
+import type { TimedTextSegment, TranscriptRecord, TranslationRecord, VideoDetail, VideoRecord } from "./types";
 
 interface TranslationProgressEvent {
   video_id: string;
@@ -75,26 +75,36 @@ function getEmbedUrl(video: VideoRecord | null | undefined): string | null {
 interface VideoPlayerProps {
   video: VideoRecord;
   onPlaybackPositionChange: (video: VideoRecord) => void;
+  onPlaybackObservedChange: (seconds: number) => void;
   onError: (message: string) => void;
 }
 
-function VideoPlayer({ video, onPlaybackPositionChange, onError }: VideoPlayerProps) {
+function VideoPlayer({
+  video,
+  onPlaybackPositionChange,
+  onPlaybackObservedChange,
+  onError
+}: VideoPlayerProps) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const latestVideoRef = useRef(video);
   const latestSavedPositionRef = useRef(video.playback_position_seconds);
   const latestObservedPositionRef = useRef(video.playback_position_seconds);
   const onPlaybackPositionChangeRef = useRef(onPlaybackPositionChange);
+  const onPlaybackObservedChangeRef = useRef(onPlaybackObservedChange);
   const onErrorRef = useRef(onError);
   const saveInFlightRef = useRef(false);
+  const lastReportedSecondRef = useRef(Math.floor(video.playback_position_seconds));
   const [playerSrc, setPlayerSrc] = useState(() => getEmbedUrl(video) ?? "");
 
   latestVideoRef.current = video;
   onPlaybackPositionChangeRef.current = onPlaybackPositionChange;
+  onPlaybackObservedChangeRef.current = onPlaybackObservedChange;
   onErrorRef.current = onError;
 
   useEffect(() => {
     latestSavedPositionRef.current = video.playback_position_seconds;
     latestObservedPositionRef.current = video.playback_position_seconds;
+    lastReportedSecondRef.current = Math.floor(video.playback_position_seconds);
   }, [video.id, video.playback_position_seconds]);
 
   useEffect(() => {
@@ -210,6 +220,11 @@ function VideoPlayer({ video, onPlaybackPositionChange, onError }: VideoPlayerPr
         const currentTime = message.info.currentTime;
         if (typeof currentTime === "number" && Number.isFinite(currentTime)) {
           latestObservedPositionRef.current = currentTime;
+          const currentSecond = Math.max(0, Math.floor(currentTime));
+          if (currentSecond !== lastReportedSecondRef.current) {
+            lastReportedSecondRef.current = currentSecond;
+            onPlaybackObservedChangeRef.current(currentSecond);
+          }
         }
       }
     };
@@ -301,6 +316,101 @@ function buildTranscriptParagraphs(text: string): string[] {
   return paragraphs;
 }
 
+interface TimedParagraph {
+  id: string;
+  text: string;
+  startSeconds: number | null;
+  endSeconds: number | null;
+}
+
+function buildTimedParagraphs(segments: TimedTextSegment[], fallbackText: string, prefix: string): TimedParagraph[] {
+  if (!segments.length) {
+    return buildTranscriptParagraphs(fallbackText).map((text, index) => ({
+      id: `${prefix}-${index}`,
+      text,
+      startSeconds: null,
+      endSeconds: null
+    }));
+  }
+
+  const paragraphs: TimedParagraph[] = [];
+  let buffer: TimedTextSegment[] = [];
+  let currentLength = 0;
+
+  const flush = () => {
+    if (!buffer.length) {
+      return;
+    }
+
+    paragraphs.push({
+      id: `${prefix}-${paragraphs.length}`,
+      text: buffer.map((segment) => segment.text).join(" ").trim(),
+      startSeconds: buffer[0].start_seconds,
+      endSeconds: buffer[buffer.length - 1].end_seconds
+    });
+
+    buffer = [];
+    currentLength = 0;
+  };
+
+  for (const segment of segments) {
+    buffer.push(segment);
+    currentLength += segment.text.length;
+
+    if (buffer.length >= 3 || currentLength >= 280) {
+      flush();
+    }
+  }
+
+  flush();
+  return paragraphs;
+}
+
+function findTimedParagraphIndex(paragraphs: TimedParagraph[], playbackSeconds: number): number {
+  if (!paragraphs.length) {
+    return -1;
+  }
+
+  const normalizedSeconds = Math.max(0, Math.floor(playbackSeconds));
+  let fallbackIndex = 0;
+
+  for (let index = 0; index < paragraphs.length; index += 1) {
+    const paragraph = paragraphs[index];
+    if (paragraph.startSeconds === null) {
+      continue;
+    }
+
+    fallbackIndex = index;
+    const paragraphEnd = paragraph.endSeconds ?? paragraph.startSeconds;
+    if (normalizedSeconds >= paragraph.startSeconds && normalizedSeconds <= paragraphEnd) {
+      return index;
+    }
+
+    if (normalizedSeconds < paragraph.startSeconds) {
+      return Math.max(0, index - 1);
+    }
+  }
+
+  return fallbackIndex;
+}
+
+function mapTranscriptIndexToTranslationIndex(
+  transcriptIndex: number,
+  transcriptCount: number,
+  translationCount: number
+): number {
+  if (transcriptIndex < 0 || transcriptCount <= 0 || translationCount <= 0) {
+    return -1;
+  }
+
+  if (translationCount === 1 || transcriptCount === 1) {
+    return 0;
+  }
+
+  const ratio = transcriptIndex / (transcriptCount - 1);
+  return Math.min(translationCount - 1, Math.max(0, Math.round(ratio * (translationCount - 1))));
+}
+
 export default function App() {
   const [videos, setVideos] = useState<VideoRecord[]>([]);
   const [selectedVideoId, setSelectedVideoId] = useState<string | null>(null);
@@ -312,6 +422,9 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [importing, setImporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [currentPlaybackSeconds, setCurrentPlaybackSeconds] = useState(0);
+  const transcriptParagraphRefs = useRef<Array<HTMLParagraphElement | null>>([]);
+  const translationParagraphRefs = useRef<Record<string, Array<HTMLParagraphElement | null>>>({});
 
   useEffect(() => {
     void bootstrap();
@@ -427,6 +540,10 @@ export default function App() {
     return () => window.clearTimeout(timeoutId);
   }, [error]);
 
+  useEffect(() => {
+    setCurrentPlaybackSeconds(detail?.video.playback_position_seconds ?? 0);
+  }, [detail?.video.id, detail?.video.playback_position_seconds]);
+
   async function bootstrap() {
     setLoading(true);
     setError(null);
@@ -501,15 +618,29 @@ export default function App() {
     );
   });
 
-  const transcriptParagraphs = detail?.transcript ? buildTranscriptParagraphs(detail.transcript.text) : [];
+  const transcriptParagraphs = detail?.transcript
+    ? buildTimedParagraphs(detail.transcript.timed_segments, detail.transcript.text, detail.transcript.id)
+    : [];
   const translationParagraphs = detail?.translations.map((translation) => ({
     id: translation.id,
     paragraphs: buildTranscriptParagraphs(translation.text)
   })) ?? [];
   const embedUrl = getEmbedUrl(detail?.video);
+  transcriptParagraphRefs.current = transcriptParagraphs.map(
+    (_, index) => transcriptParagraphRefs.current[index] ?? null
+  );
+  translationParagraphRefs.current = Object.fromEntries(
+    translationParagraphs.map((translation) => [
+      translation.id,
+      translation.paragraphs.map(
+        (_, index) => translationParagraphRefs.current[translation.id]?.[index] ?? null
+      )
+    ])
+  );
 
   function handlePlaybackPositionChange(updatedVideo: VideoRecord) {
     setVideos((current) => mergeVideoRecord(current, updatedVideo));
+    setCurrentPlaybackSeconds(updatedVideo.playback_position_seconds);
     setDetail((current) => {
       if (!current || current.video.id !== updatedVideo.id) {
         return current;
@@ -519,6 +650,43 @@ export default function App() {
         ...current,
         video: updatedVideo
       };
+    });
+  }
+
+  function scrollToTranscriptPosition() {
+    const targetIndex = findTimedParagraphIndex(transcriptParagraphs, currentPlaybackSeconds);
+    if (targetIndex < 0) {
+      return;
+    }
+
+    transcriptParagraphRefs.current[targetIndex]?.scrollIntoView({
+      behavior: "smooth",
+      block: "center"
+    });
+  }
+
+  function scrollToTranslationPosition(translationId: string, paragraphCount: number) {
+    if (!paragraphCount) {
+      return;
+    }
+
+    const transcriptIndex = findTimedParagraphIndex(transcriptParagraphs, currentPlaybackSeconds);
+    const targetIndex =
+      transcriptIndex >= 0
+        ? mapTranscriptIndexToTranslationIndex(
+            transcriptIndex,
+            transcriptParagraphs.length,
+            paragraphCount
+          )
+        : 0;
+
+    if (targetIndex < 0) {
+      return;
+    }
+
+    translationParagraphRefs.current[translationId]?.[targetIndex]?.scrollIntoView({
+      behavior: "smooth",
+      block: "center"
     });
   }
 
@@ -572,6 +740,7 @@ export default function App() {
               key={detail?.video.id}
               video={detail!.video}
               onPlaybackPositionChange={handlePlaybackPositionChange}
+              onPlaybackObservedChange={setCurrentPlaybackSeconds}
               onError={(message) => setError(message)}
             />
           ) : (
@@ -611,9 +780,26 @@ export default function App() {
             {activeTab === "transcript" ? (
               detail?.transcript ? (
                 <article className="document-card reading-card">
+                  <div className="reading-card-toolbar">
+                    <button
+                      className="secondary-button jump-button"
+                      type="button"
+                      onClick={scrollToTranscriptPosition}
+                      disabled={!transcriptParagraphs.length}
+                    >
+                      Jump to now
+                    </button>
+                  </div>
                   <div className="reading-flow">
                     {transcriptParagraphs.map((paragraph, index) => (
-                      <p key={`${detail.transcript?.id ?? "transcript"}-${index}`}>{paragraph}</p>
+                      <p
+                        key={paragraph.id}
+                        ref={(element) => {
+                          transcriptParagraphRefs.current[index] = element;
+                        }}
+                      >
+                        {paragraph.text}
+                      </p>
                     ))}
                   </div>
                 </article>
@@ -625,9 +811,30 @@ export default function App() {
                 {translationParagraphs.length ? (
                   translationParagraphs.map((translation) => (
                     <article key={translation.id} className="document-card reading-card">
+                      <div className="reading-card-toolbar">
+                        <button
+                          className="secondary-button jump-button"
+                          type="button"
+                          onClick={() =>
+                            scrollToTranslationPosition(translation.id, translation.paragraphs.length)
+                          }
+                          disabled={!translation.paragraphs.length}
+                        >
+                          Jump to now
+                        </button>
+                      </div>
                       <div className="reading-flow">
                         {translation.paragraphs.map((paragraph, index) => (
-                          <p key={`${translation.id}-${index}`}>{paragraph}</p>
+                          <p
+                            key={`${translation.id}-${index}`}
+                            ref={(element) => {
+                              const refs = translationParagraphRefs.current[translation.id] ?? [];
+                              refs[index] = element;
+                              translationParagraphRefs.current[translation.id] = refs;
+                            }}
+                          >
+                            {paragraph}
+                          </p>
                         ))}
                       </div>
                     </article>
