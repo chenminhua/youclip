@@ -601,6 +601,7 @@ export default function App() {
     Record<string, Record<string, SummaryRecord["status"]>>
   >({});
   const [error, setError] = useState<string | null>(null);
+  const [copiedSectionKey, setCopiedSectionKey] = useState<string | null>(null);
   const [currentPlaybackSeconds, setCurrentPlaybackSeconds] = useState(0);
   const transcriptParagraphRefs = useRef<Array<HTMLParagraphElement | null>>([]);
   const translationParagraphRefs = useRef<Record<string, Array<HTMLParagraphElement | null>>>({});
@@ -650,6 +651,18 @@ export default function App() {
     window.addEventListener("keydown", handleGlobalKeyDown);
     return () => window.removeEventListener("keydown", handleGlobalKeyDown);
   }, [activeScreen, savingSettings]);
+
+  useEffect(() => {
+    if (!copiedSectionKey) {
+      return;
+    }
+
+    const timeoutId = window.setTimeout(() => {
+      setCopiedSectionKey((current) => (current === copiedSectionKey ? null : current));
+    }, 1800);
+
+    return () => window.clearTimeout(timeoutId);
+  }, [copiedSectionKey]);
 
   useEffect(() => {
     if (!("__TAURI_INTERNALS__" in window)) {
@@ -1079,6 +1092,8 @@ export default function App() {
   const transcriptParagraphs = detail?.transcript
     ? buildTimedParagraphs(detail.transcript.timed_segments, detail.transcript.text, detail.transcript.id)
     : [];
+  const transcriptText = detail?.transcript?.text.trim() ?? "";
+  const transcriptCopyText = transcriptParagraphs.map((paragraph) => paragraph.text.trim()).filter(Boolean).join("\n\n");
   const translationParagraphs =
     detail?.translations.map((translation) => ({
       translation,
@@ -1181,6 +1196,21 @@ export default function App() {
       behavior: "smooth",
       block: "center"
     });
+  }
+
+  async function handleCopyContent(sectionKey: string, text: string) {
+    const normalizedText = text.trim();
+    if (!normalizedText) {
+      return;
+    }
+
+    try {
+      await navigator.clipboard.writeText(normalizedText);
+      setCopiedSectionKey(sectionKey);
+      setError(null);
+    } catch (copyError) {
+      setError(getErrorMessage(copyError));
+    }
   }
 
   function renderDetailActions(video: VideoRecord) {
@@ -1545,6 +1575,15 @@ export default function App() {
                     error={detail.transcript.fetch_status === "failed" ? detail.transcript.fetch_error : null}
                   />
                   <div className="reading-card-toolbar">
+                    {transcriptText ? (
+                      <button
+                        className="secondary-button jump-button"
+                        type="button"
+                        onClick={() => void handleCopyContent("transcript", transcriptCopyText)}
+                      >
+                        {copiedSectionKey === "transcript" ? "Copied" : "Copy"}
+                      </button>
+                    ) : null}
                     <button
                       className="secondary-button jump-button"
                       type="button"
@@ -1596,6 +1635,20 @@ export default function App() {
                         error={translation.translation.status === "failed" ? translation.translation.error_message : null}
                       />
                       <div className="reading-card-toolbar">
+                        {translation.translation.text.trim() ? (
+                          <button
+                            className="secondary-button jump-button"
+                            type="button"
+                            onClick={() =>
+                              void handleCopyContent(
+                                `translation-${translation.translation.id}`,
+                                translation.translation.text
+                              )
+                            }
+                          >
+                            {copiedSectionKey === `translation-${translation.translation.id}` ? "Copied" : "Copy"}
+                          </button>
+                        ) : null}
                         <button
                           className="secondary-button jump-button"
                           type="button"
@@ -1665,6 +1718,17 @@ export default function App() {
                       </span>
                       <span className="summary-language">{summary.source_language}</span>
                     </div>
+                    {summary.text.trim() ? (
+                      <div className="reading-card-toolbar summary-card-toolbar">
+                        <button
+                          className="secondary-button jump-button"
+                          type="button"
+                          onClick={() => void handleCopyContent(`summary-${summary.id}`, summary.text)}
+                        >
+                          {copiedSectionKey === `summary-${summary.id}` ? "Copied" : "Copy"}
+                        </button>
+                      </div>
+                    ) : null}
                     <div className="reading-flow">
                       <p>{summary.text}</p>
                     </div>

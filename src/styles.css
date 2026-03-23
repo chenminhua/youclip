@@ -480,12 +480,18 @@ select {
 .reading-card-toolbar {
   display: flex;
   justify-content: flex-end;
+  align-items: center;
+  gap: 10px;
   position: sticky;
   top: 10px;
   z-index: 2;
   margin: -20px 0 12px;
   padding: 0;
   pointer-events: none;
+}
+
+.summary-card-toolbar {
+  margin-top: -4px;
 }
 
 .jump-button {
