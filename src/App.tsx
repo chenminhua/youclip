@@ -1,4 +1,4 @@
-import { FormEvent, PointerEvent as ReactPointerEvent, useEffect, useRef, useState } from "react";
+import { FormEvent, PointerEvent as ReactPointerEvent, ReactNode, useEffect, useRef, useState } from "react";
 import {
   generateSummaries,
   getAppSettings,
@@ -564,6 +564,41 @@ function buildTranscriptParagraphs(text: string): string[] {
   return paragraphs;
 }
 
+interface SearchMatchRange {
+  start: number;
+  end: number;
+}
+
+function findSearchMatchRanges(text: string, query: string): SearchMatchRange[] {
+  const normalizedQuery = query.trim().toLocaleLowerCase();
+  if (!normalizedQuery) {
+    return [];
+  }
+
+  const normalizedText = text.toLocaleLowerCase();
+  const matches: SearchMatchRange[] = [];
+  let startIndex = 0;
+
+  while (startIndex < normalizedText.length) {
+    const matchIndex = normalizedText.indexOf(normalizedQuery, startIndex);
+    if (matchIndex < 0) {
+      break;
+    }
+
+    matches.push({
+      start: matchIndex,
+      end: matchIndex + normalizedQuery.length
+    });
+    startIndex = matchIndex + normalizedQuery.length;
+  }
+
+  return matches;
+}
+
+function countSearchMatches(text: string, query: string): number {
+  return findSearchMatchRanges(text, query).length;
+}
+
 interface TimedParagraph {
   id: string;
   text: string;
@@ -690,8 +725,14 @@ export default function App() {
   const [videoPaneCollapsed, setVideoPaneCollapsed] = useState(false);
   const [readingPaneCollapsed, setReadingPaneCollapsed] = useState(false);
   const [videoPaneRatio, setVideoPaneRatio] = useState(0.42);
+  const [readingSearchOpen, setReadingSearchOpen] = useState(false);
+  const [readingSearchQuery, setReadingSearchQuery] = useState("");
+  const [readingSearchActiveIndex, setReadingSearchActiveIndex] = useState(0);
   const transcriptParagraphRefs = useRef<Array<HTMLParagraphElement | null>>([]);
   const translationParagraphRefs = useRef<Record<string, Array<HTMLParagraphElement | null>>>({});
+  const readingSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const readingSearchMatchRefs = useRef<Array<HTMLElement | null>>([]);
+  const activeReadingMatchCountRef = useRef(0);
   const detailLayoutRef = useRef<HTMLDivElement | null>(null);
   const resizeDragStateRef = useRef<{
     pointerId: number;
@@ -714,6 +755,11 @@ export default function App() {
   }, [selectedVideoId]);
 
   useEffect(() => {
+    setReadingSearchOpen(false);
+    setReadingSearchActiveIndex(0);
+  }, [selectedVideoId]);
+
+  useEffect(() => {
     if (!isImportModalOpen) {
       return;
     }
@@ -730,6 +776,49 @@ export default function App() {
 
   useEffect(() => {
     function handleGlobalKeyDown(event: KeyboardEvent) {
+      const canOpenReadingSearch =
+        activeScreen === "library" &&
+        !isImportModalOpen &&
+        Boolean(detail) &&
+        !readingPaneCollapsed &&
+        event.metaKey &&
+        !event.shiftKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        event.key.toLowerCase() === "f";
+
+      if (canOpenReadingSearch) {
+        event.preventDefault();
+        setReadingSearchOpen(true);
+        return;
+      }
+
+      if (
+        readingSearchOpen &&
+        activeScreen === "library" &&
+        !isImportModalOpen &&
+        event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        event.key.toLowerCase() === "g"
+      ) {
+        event.preventDefault();
+        const matchCount = activeReadingMatchCountRef.current;
+        if (matchCount > 0) {
+          setReadingSearchActiveIndex((current) => {
+            const nextIndex = current + (event.shiftKey ? -1 : 1);
+            return ((nextIndex % matchCount) + matchCount) % matchCount;
+          });
+        }
+        return;
+      }
+
+      if (readingSearchOpen && event.key === "Escape") {
+        event.preventDefault();
+        setReadingSearchOpen(false);
+        return;
+      }
+
       if (event.metaKey && !event.shiftKey && !event.ctrlKey && !event.altKey && event.key === ",") {
         event.preventDefault();
         setActiveScreen("settings");
@@ -743,7 +832,7 @@ export default function App() {
 
     window.addEventListener("keydown", handleGlobalKeyDown);
     return () => window.removeEventListener("keydown", handleGlobalKeyDown);
-  }, [activeScreen, savingSettings]);
+  }, [activeScreen, detail, isImportModalOpen, readingPaneCollapsed, readingSearchOpen, savingSettings]);
 
   useEffect(() => {
     if (!copiedSectionKey) {
@@ -1328,6 +1417,31 @@ export default function App() {
       .map(([videoId]) => videoId)
   );
   const embedUrl = getEmbedUrl(detail?.video);
+  const activeReadingSearchQuery = readingSearchOpen ? readingSearchQuery.trim() : "";
+  const activeReadingMatchCount =
+    activeTab === "transcript"
+      ? transcriptParagraphs.reduce(
+          (total, paragraph) => total + countSearchMatches(paragraph.text, activeReadingSearchQuery),
+          0
+        )
+      : activeTab === "translation"
+        ? translationParagraphs.reduce(
+            (translationTotal, translation) =>
+              translationTotal +
+              translation.paragraphs.reduce(
+                (paragraphTotal, paragraph) => paragraphTotal + countSearchMatches(paragraph, activeReadingSearchQuery),
+                0
+              ),
+            0
+          )
+        : visibleSummaries.reduce(
+            (total, summary) => total + countSearchMatches(summary.text, activeReadingSearchQuery),
+            0
+          );
+  const activeReadingDisplayIndex =
+    activeReadingMatchCount > 0 ? ((readingSearchActiveIndex % activeReadingMatchCount) + activeReadingMatchCount) % activeReadingMatchCount : 0;
+  activeReadingMatchCountRef.current = activeReadingMatchCount;
+  readingSearchMatchRefs.current = [];
   transcriptParagraphRefs.current = transcriptParagraphs.map(
     (_, index) => transcriptParagraphRefs.current[index] ?? null
   );
@@ -1339,6 +1453,99 @@ export default function App() {
       )
     ])
   );
+
+  useEffect(() => {
+    if (!readingSearchOpen) {
+      return;
+    }
+
+    const focusId = window.requestAnimationFrame(() => {
+      readingSearchInputRef.current?.focus();
+      readingSearchInputRef.current?.select();
+    });
+
+    return () => window.cancelAnimationFrame(focusId);
+  }, [readingSearchOpen]);
+
+  useEffect(() => {
+    if (!readingSearchOpen) {
+      return;
+    }
+
+    if (activeReadingMatchCount <= 0) {
+      setReadingSearchActiveIndex(0);
+      return;
+    }
+
+    setReadingSearchActiveIndex((current) => {
+      const normalizedCurrent = Number.isFinite(current) ? current : 0;
+      return ((normalizedCurrent % activeReadingMatchCount) + activeReadingMatchCount) % activeReadingMatchCount;
+    });
+  }, [activeReadingMatchCount, activeTab, readingSearchOpen]);
+
+  useEffect(() => {
+    if (!readingSearchOpen || activeReadingMatchCount <= 0) {
+      return;
+    }
+
+    const scrollId = window.requestAnimationFrame(() => {
+      readingSearchMatchRefs.current[activeReadingDisplayIndex]?.scrollIntoView({
+        behavior: "smooth",
+        block: "center",
+        inline: "nearest"
+      });
+    });
+
+    return () => window.cancelAnimationFrame(scrollId);
+  }, [activeReadingDisplayIndex, activeReadingMatchCount, activeReadingSearchQuery, readingSearchOpen]);
+
+  function moveReadingSearch(direction: 1 | -1) {
+    if (activeReadingMatchCount <= 0) {
+      return;
+    }
+
+    setReadingSearchActiveIndex((current) => {
+      const nextIndex = current + direction;
+      return ((nextIndex % activeReadingMatchCount) + activeReadingMatchCount) % activeReadingMatchCount;
+    });
+  }
+
+  function renderHighlightedText(text: string): ReactNode {
+    const matches = findSearchMatchRanges(text, activeReadingSearchQuery);
+    if (!matches.length) {
+      return text;
+    }
+
+    const fragments: ReactNode[] = [];
+    let cursor = 0;
+
+    matches.forEach((match, index) => {
+      if (cursor < match.start) {
+        fragments.push(text.slice(cursor, match.start));
+      }
+
+      const matchIndex = readingSearchMatchRefs.current.length;
+      const isActive = matchIndex === activeReadingDisplayIndex;
+      fragments.push(
+        <mark
+          key={`${match.start}-${match.end}-${index}`}
+          ref={(element) => {
+            readingSearchMatchRefs.current[matchIndex] = element;
+          }}
+          className={`reading-search-hit ${isActive ? "active" : ""}`}
+        >
+          {text.slice(match.start, match.end)}
+        </mark>
+      );
+      cursor = match.end;
+    });
+
+    if (cursor < text.length) {
+      fragments.push(text.slice(cursor));
+    }
+
+    return fragments;
+  }
 
   function handlePlaybackPositionChange(updatedVideo: VideoRecord) {
     setVideos((current) => mergeVideoRecord(current, updatedVideo));
@@ -1510,6 +1717,76 @@ export default function App() {
     }
 
     return null;
+  }
+
+  function renderReadingSearchBar() {
+    if (!detail || !readingSearchOpen) {
+      return null;
+    }
+
+    return (
+      <div className="reading-search-bar" role="search" aria-label="Search in current document">
+        <input
+          ref={readingSearchInputRef}
+          className="text-input reading-search-input"
+          type="text"
+          value={readingSearchQuery}
+          onChange={(event) => {
+            setReadingSearchQuery(event.target.value);
+            setReadingSearchActiveIndex(0);
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              setReadingSearchOpen(false);
+              return;
+            }
+
+            if (event.key === "Escape") {
+              event.preventDefault();
+              setReadingSearchOpen(false);
+            }
+          }}
+          placeholder={`Search ${activeTab}`}
+          spellCheck={false}
+          autoCapitalize="off"
+          autoCorrect="off"
+        />
+        <span className="reading-search-status" aria-live="polite">
+          {activeReadingSearchQuery
+            ? activeReadingMatchCount
+              ? `${activeReadingDisplayIndex + 1}/${activeReadingMatchCount}`
+              : "0/0"
+            : "Type to search"}
+        </span>
+        <button
+          className="secondary-button reading-search-nav"
+          type="button"
+          onClick={() => moveReadingSearch(-1)}
+          disabled={activeReadingMatchCount <= 0}
+          aria-label="Previous match"
+        >
+          Prev
+        </button>
+        <button
+          className="secondary-button reading-search-nav"
+          type="button"
+          onClick={() => moveReadingSearch(1)}
+          disabled={activeReadingMatchCount <= 0}
+          aria-label="Next match"
+        >
+          Next
+        </button>
+        <button
+          className="secondary-button reading-search-close"
+          type="button"
+          onClick={() => setReadingSearchOpen(false)}
+          aria-label="Close search"
+        >
+          Done
+        </button>
+      </div>
+    );
   }
 
   function renderSettingsScreen() {
@@ -1903,6 +2180,7 @@ export default function App() {
                       </button>
                     </div>
                   </div>
+                  {renderReadingSearchBar()}
                 </div>
 
                 <div
@@ -1931,7 +2209,7 @@ export default function App() {
                                   transcriptParagraphRefs.current[index] = element;
                                 }}
                               >
-                                {paragraph.text}
+                                {renderHighlightedText(paragraph.text)}
                               </p>
                             ))}
                           </div>
@@ -1980,7 +2258,7 @@ export default function App() {
                                       translationParagraphRefs.current[translation.translation.id] = refs;
                                     }}
                                   >
-                                    {paragraph}
+                                    {renderHighlightedText(paragraph)}
                                   </p>
                                 ))}
                               </div>
@@ -2033,7 +2311,7 @@ export default function App() {
                               <span className="summary-language">{summary.source_language}</span>
                             </div>
                             <div className="reading-flow">
-                              <p>{summary.text}</p>
+                              <p>{renderHighlightedText(summary.text)}</p>
                             </div>
                           </article>
                         ))}
