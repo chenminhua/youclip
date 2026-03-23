@@ -744,13 +744,25 @@ select {
   top: 18px;
   right: 18px;
   z-index: 3;
+  opacity: 0;
+  transform: translateY(-6px);
+  pointer-events: none;
+  transition:
+    opacity 180ms ease,
+    transform 180ms ease;
+}
+
+.reading-pane-body.has-floating-actions:hover .reading-floating-actions,
+.reading-pane-body.has-floating-actions:focus-within .reading-floating-actions {
+  opacity: 1;
+  transform: translateY(0);
+  pointer-events: auto;
 }
 
 .reading-scroll-area {
   flex: 1 1 auto;
   min-height: 0;
   overflow: auto;
-  padding: 0 92px 0 0;
 }
 
 .reading-surface {
@@ -914,24 +926,26 @@ select {
 }
 
 .notes-pane {
+  flex: 1 1 auto;
   min-height: 100%;
-  gap: 16px;
+  overflow: hidden;
+  gap: 10px;
 }
 
 .notes-list {
   flex: 1 1 auto;
   min-height: 0;
   overflow: auto;
-  padding: 14px 92px 0 0;
+  padding: 6px 28px 0 0;
 }
 
 .note-card {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
-  gap: 14px;
+  gap: 10px;
   align-items: start;
-  padding: 16px 18px;
-  border-radius: 18px;
+  padding: 10px 12px;
+  border-radius: 14px;
   background: rgba(255, 250, 240, 0.05);
   border: 1px solid rgba(255, 255, 255, 0.08);
 }
@@ -942,7 +956,7 @@ select {
   background: transparent;
   color: #f4c76d;
   cursor: pointer;
-  font-size: 0.82rem;
+  font-size: 0.74rem;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
 }
@@ -961,28 +975,33 @@ select {
   white-space: pre-wrap;
   overflow-wrap: break-word;
   color: rgba(245, 241, 232, 0.92);
+  font-size: 0.9rem;
+  line-height: 1.55;
 }
 
 .notes-composer {
   flex: 0 0 auto;
-  padding: 0 92px 0 0;
+  padding: 0 28px 0 0;
 }
 
 .notes-composer-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
 }
 
 .notes-composer-header strong {
   color: #fff1cf;
-  font-size: 0.9rem;
+  font-size: 0.82rem;
   font-variant-numeric: tabular-nums;
 }
 
 .notes-input {
-  min-height: 104px;
+  min-height: 78px;
+  padding: 10px 12px;
+  font-size: 0.9rem;
+  line-height: 1.45;
   resize: vertical;
 }
 
@@ -1218,10 +1237,6 @@ select {
     padding: 8px 0 4px;
   }
 
-  .reading-scroll-area {
-    padding-right: 84px;
-  }
-
   .reading-surface {
     padding: 12px;
   }
@@ -1251,6 +1266,12 @@ select {
   .reading-search-nav,
   .reading-search-close {
     width: 100%;
+  }
+
+  .reading-floating-actions {
+    opacity: 1;
+    transform: none;
+    pointer-events: auto;
   }
 
   .modal-actions {

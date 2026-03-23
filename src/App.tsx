@@ -1876,6 +1876,8 @@ export default function App() {
     return null;
   }
 
+  const readingActions = renderReadingActions();
+
   function renderReadingSearchBar() {
     if (!detail || !readingSearchOpen) {
       return null;
@@ -1971,10 +1973,6 @@ export default function App() {
         </div>
 
         <div className="notes-composer">
-          <div className="notes-composer-header">
-            <span className="eyebrow">Current Timestamp</span>
-            <strong>{formatTimestamp(currentPlaybackSeconds)}</strong>
-          </div>
           <textarea
             className="text-input notes-input"
             value={noteDraft}
@@ -2399,13 +2397,16 @@ export default function App() {
                 </div>
 
                 <div
-                  className={`pane-body reading-pane-body ${
+                  className={`pane-body reading-pane-body ${readingActions ? "has-floating-actions" : ""} ${
                     activeTab === "translation" || activeTab === "summary" ? "translations-stack" : ""
                   }`}
                 >
-                  {renderReadingActions()}
-                  <div className="reading-scroll-area">
-                    {activeTab === "transcript" ? (
+                  {readingActions}
+                  {activeTab === "notes" ? (
+                    renderNotesPane()
+                  ) : (
+                    <div className="reading-scroll-area">
+                      {activeTab === "transcript" ? (
                       detail?.transcript ? (
                         <article className="reading-surface">
                           <ProgressHeader
@@ -2551,10 +2552,9 @@ export default function App() {
                           </div>
                         ) : null}
                       </div>
-                    ) : (
-                      renderNotesPane()
-                    )}
-                  </div>
+                    ) : null}
+                    </div>
+                  )}
                 </div>
               </div>
             ) : (
