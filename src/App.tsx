@@ -58,6 +58,50 @@ interface ProgressHeaderProps {
   error?: string | null;
 }
 
+function LibraryActionIcon({ action }: { action: "delete" | "done" | "restore" | "undo" }) {
+  if (action === "delete") {
+    return (
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path
+          d="M9 3.75h6l.75 1.5H19.5a.75.75 0 0 1 0 1.5H4.5a.75.75 0 0 1 0-1.5h3.75L9 3.75Zm-1.5 6a.75.75 0 0 1 .75-.75h7.5a.75.75 0 0 1 .75.75v7.5a2.25 2.25 0 0 1-2.25 2.25h-4.5A2.25 2.25 0 0 1 7.5 17.25v-7.5Zm3 1.5a.75.75 0 0 0-1.5 0v5.25a.75.75 0 0 0 1.5 0v-5.25Zm4.5 0a.75.75 0 0 0-1.5 0v5.25a.75.75 0 0 0 1.5 0v-5.25Z"
+          fill="currentColor"
+        />
+      </svg>
+    );
+  }
+
+  if (action === "done") {
+    return (
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path
+          d="M12 3.75a8.25 8.25 0 1 0 8.25 8.25.75.75 0 0 0-1.5 0A6.75 6.75 0 1 1 12 5.25a.75.75 0 0 0 0-1.5Zm7.28 2.47a.75.75 0 0 1 0 1.06l-7.5 7.5a.75.75 0 0 1-1.06 0l-3-3a.75.75 0 1 1 1.06-1.06l2.47 2.47 6.97-6.97a.75.75 0 0 1 1.06 0Z"
+          fill="currentColor"
+        />
+      </svg>
+    );
+  }
+
+  if (action === "restore") {
+    return (
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path
+          d="M12 4.5a7.5 7.5 0 1 1-7.18 9.75.75.75 0 1 1 1.43-.46A6 6 0 1 0 7.93 7.3h3.32a.75.75 0 0 1 0 1.5H4.5V2.25a.75.75 0 0 1 1.5 0v3.62A7.47 7.47 0 0 1 12 4.5Z"
+          fill="currentColor"
+        />
+      </svg>
+    );
+  }
+
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path
+        d="M12 4.5a7.47 7.47 0 0 1 6.16 3.22V4.5a.75.75 0 0 1 1.5 0v6.75h-6.75a.75.75 0 0 1 0-1.5h3.32a6 6 0 1 0 1.52 5.95.75.75 0 0 1 1.46.35A7.5 7.5 0 1 1 12 4.5Z"
+        fill="currentColor"
+      />
+    </svg>
+  );
+}
+
 function ProgressHeader({ title, progress, status, wordCount, durationMs, error }: ProgressHeaderProps) {
   if (status === "completed") {
     return <CompletionMeta title={title} wordCount={wordCount} durationMs={durationMs} />;
@@ -1468,18 +1512,6 @@ export default function App() {
     return null;
   }
 
-  function formatLibraryStateLabel(libraryState: VideoLibraryState): string {
-    if (libraryState === "new") {
-      return "New";
-    }
-
-    if (libraryState === "done") {
-      return "Done";
-    }
-
-    return "Deleted";
-  }
-
   function renderSettingsScreen() {
     return (
       <section className="content-pane settings-pane">
@@ -1694,26 +1726,97 @@ export default function App() {
           ) : null}
 
           {filteredVideos.map((video) => (
-            <button
+            <div
               key={video.id}
-              type="button"
               className={`library-item status-${video.status} ${video.id === selectedVideoId ? "selected" : ""}`}
-              onClick={() => setSelectedVideoId(video.id)}
             >
-              <div className="library-item-header">
-                <strong className="library-item-title">{video.title}</strong>
-                {isVideoProcessing(video, summaryProcessingVideoIds, summaryRequestVideoId) ? (
-                  <span className="library-item-spinner" aria-hidden="true" />
+              <button
+                type="button"
+                className="library-item-main"
+                onClick={() => setSelectedVideoId(video.id)}
+              >
+                <div className="library-item-header">
+                  <strong className="library-item-title">{video.title}</strong>
+                  {isVideoProcessing(video, summaryProcessingVideoIds, summaryRequestVideoId) ? (
+                    <span className="library-item-spinner" aria-hidden="true" />
+                  ) : null}
+                </div>
+                <div className="library-item-meta">
+                  <span className="library-item-channel">{video.channel_name}</span>
+                  <span className="library-item-duration">{formatDuration(video.duration_seconds)}</span>
+                </div>
+              </button>
+
+              <div className="library-item-actions">
+                {video.library_state === "deleted" ? (
+                  <button
+                    type="button"
+                    className="library-item-action library-item-action-restore"
+                    aria-label="Restore video"
+                    onClick={() => {
+                      setSelectedVideoId(video.id);
+                      void handleRestoreVideo(video.id);
+                    }}
+                  >
+                    <LibraryActionIcon action="restore" />
+                  </button>
+                ) : null}
+
+                {video.library_state === "new" ? (
+                  <>
+                    <button
+                      type="button"
+                      className="library-item-action library-item-action-delete"
+                      aria-label="Delete video"
+                      onClick={() => {
+                        setSelectedVideoId(video.id);
+                        void handleTrashVideo(video.id);
+                      }}
+                    >
+                      <LibraryActionIcon action="delete" />
+                    </button>
+                    <button
+                      type="button"
+                      className="library-item-action library-item-action-done"
+                      aria-label="Mark video done"
+                      onClick={() => {
+                        setSelectedVideoId(video.id);
+                        void handleMarkVideoDone(video.id);
+                      }}
+                    >
+                      <LibraryActionIcon action="done" />
+                    </button>
+                  </>
+                ) : null}
+
+                {video.library_state === "done" ? (
+                  <>
+                    <button
+                      type="button"
+                      className="library-item-action library-item-action-undo"
+                      aria-label="Mark video as new"
+                      onClick={() => {
+                        setSelectedVideoId(video.id);
+                        void handleMarkVideoNew(video.id);
+                      }}
+                    >
+                      <LibraryActionIcon action="undo" />
+                    </button>
+                    <button
+                      type="button"
+                      className="library-item-action library-item-action-delete"
+                      aria-label="Delete video"
+                      onClick={() => {
+                        setSelectedVideoId(video.id);
+                        void handleTrashVideo(video.id);
+                      }}
+                    >
+                      <LibraryActionIcon action="delete" />
+                    </button>
+                  </>
                 ) : null}
               </div>
-              <div className="library-item-meta">
-                <span>{video.channel_name}</span>
-                <span className={`state-pill state-${video.library_state}`}>
-                  {formatLibraryStateLabel(video.library_state)}
-                </span>
-                <span>{formatDuration(video.duration_seconds)}</span>
-              </div>
-            </button>
+            </div>
           ))}
         </div>
       </section>
