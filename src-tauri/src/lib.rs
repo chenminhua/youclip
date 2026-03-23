@@ -107,11 +107,23 @@ struct SummaryRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+struct NoteRecord {
+    id: String,
+    video_id: String,
+    timestamp_seconds: u32,
+    content: String,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 struct VideoDetail {
     video: VideoRecord,
     transcript: Option<TranscriptRecord>,
     translations: Vec<TranslationRecord>,
     summaries: Vec<SummaryRecord>,
+    notes: Vec<NoteRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -341,6 +353,16 @@ impl Storage {
                   FOREIGN KEY(video_id) REFERENCES videos(id) ON DELETE CASCADE
                 );
 
+                CREATE TABLE IF NOT EXISTS notes (
+                  id TEXT PRIMARY KEY,
+                  video_id TEXT NOT NULL,
+                  timestamp_seconds INTEGER NOT NULL,
+                  content TEXT NOT NULL,
+                  created_at TEXT NOT NULL,
+                  updated_at TEXT NOT NULL,
+                  FOREIGN KEY(video_id) REFERENCES videos(id) ON DELETE CASCADE
+                );
+
                 CREATE TABLE IF NOT EXISTS llm_profiles (
                   id TEXT PRIMARY KEY,
                   name TEXT NOT NULL UNIQUE,
@@ -362,6 +384,7 @@ impl Storage {
                 CREATE INDEX IF NOT EXISTS idx_videos_updated_at ON videos(updated_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_translations_video_id ON translations(video_id, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_summaries_video_id ON summaries(video_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_notes_video_id_timestamp ON notes(video_id, timestamp_seconds ASC, created_at ASC);
                 ",
             )
             .map_err(|error| format!("Failed to initialize SQLite schema: {error}"))?;
@@ -448,6 +471,30 @@ impl Storage {
                 [],
             )
             .map_err(|error| format!("Failed to add summaries index: {error}"))?;
+
+        connection
+            .execute(
+                "
+                CREATE TABLE IF NOT EXISTS notes (
+                  id TEXT PRIMARY KEY,
+                  video_id TEXT NOT NULL,
+                  timestamp_seconds INTEGER NOT NULL,
+                  content TEXT NOT NULL,
+                  created_at TEXT NOT NULL,
+                  updated_at TEXT NOT NULL,
+                  FOREIGN KEY(video_id) REFERENCES videos(id) ON DELETE CASCADE
+                )
+                ",
+                [],
+            )
+            .map_err(|error| format!("Failed to migrate notes schema: {error}"))?;
+
+        connection
+            .execute(
+                "CREATE INDEX IF NOT EXISTS idx_notes_video_id_timestamp ON notes(video_id, timestamp_seconds ASC, created_at ASC)",
+                [],
+            )
+            .map_err(|error| format!("Failed to add notes index: {error}"))?;
 
         let transcript_columns = {
             let mut statement = connection
@@ -751,11 +798,31 @@ impl Storage {
             .map(hydrate_summary)
             .collect();
 
+        let mut note_statement = connection
+            .prepare(
+                "
+                SELECT
+                  id, video_id, timestamp_seconds, content, created_at, updated_at
+                FROM notes
+                WHERE video_id = ?1
+                ORDER BY timestamp_seconds ASC, datetime(created_at) ASC
+                ",
+            )
+            .map_err(|error| format!("Failed to prepare notes query: {error}"))?;
+
+        let note_rows = note_statement
+            .query_map([video_id], map_note_row)
+            .map_err(|error| format!("Failed to query notes: {error}"))?;
+        let notes = note_rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("Failed to decode notes: {error}"))?;
+
         Ok(VideoDetail {
             video,
             transcript,
             translations,
             summaries,
+            notes,
         })
     }
 
@@ -1075,6 +1142,56 @@ impl Storage {
             .optional()
             .map_err(|error| format!("Failed to reload video after library state update: {error}"))?
             .ok_or_else(|| "Video not found".to_string())
+    }
+
+    fn create_note(
+        &self,
+        video_id: &str,
+        timestamp_seconds: u32,
+        content: &str,
+    ) -> Result<NoteRecord, String> {
+        let connection = self.connection()?;
+        let normalized_content = content.trim();
+        if normalized_content.is_empty() {
+            return Err("Note content is required.".to_string());
+        }
+
+        connection
+            .query_row("SELECT id FROM videos WHERE id = ?1", [video_id], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()
+            .map_err(|error| format!("Failed to validate note target video: {error}"))?
+            .ok_or_else(|| "Video not found".to_string())?;
+
+        let now = timestamp_now();
+        let note = NoteRecord {
+            id: format!("note-{}", Uuid::new_v4()),
+            video_id: video_id.to_string(),
+            timestamp_seconds,
+            content: normalized_content.to_string(),
+            created_at: now.clone(),
+            updated_at: now,
+        };
+
+        connection
+            .execute(
+                "
+                INSERT INTO notes (id, video_id, timestamp_seconds, content, created_at, updated_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                ",
+                params![
+                    note.id,
+                    note.video_id,
+                    i64::from(note.timestamp_seconds),
+                    note.content,
+                    note.created_at,
+                    note.updated_at
+                ],
+            )
+            .map_err(|error| format!("Failed to persist note: {error}"))?;
+
+        Ok(note)
     }
 
     fn video_dir(&self, video_id: &str) -> PathBuf {
@@ -3327,6 +3444,17 @@ fn map_summary_row(row: &Row<'_>) -> rusqlite::Result<SummaryRecord> {
     })
 }
 
+fn map_note_row(row: &Row<'_>) -> rusqlite::Result<NoteRecord> {
+    Ok(NoteRecord {
+        id: row.get(0)?,
+        video_id: row.get(1)?,
+        timestamp_seconds: row.get::<_, i64>(2)?.max(0) as u32,
+        content: row.get(3)?,
+        created_at: row.get(4)?,
+        updated_at: row.get(5)?,
+    })
+}
+
 #[tauri::command]
 fn list_videos(state: State<'_, AppState>) -> Result<Vec<VideoRecord>, String> {
     state.storage.list_videos()
@@ -3359,6 +3487,18 @@ fn update_video_playback_position(
     state
         .storage
         .update_video_playback_position(&video_id, playback_position_seconds)
+}
+
+#[tauri::command]
+fn create_note(
+    video_id: String,
+    timestamp_seconds: u32,
+    content: String,
+    state: State<'_, AppState>,
+) -> Result<NoteRecord, String> {
+    state
+        .storage
+        .create_note(&video_id, timestamp_seconds, &content)
 }
 
 #[tauri::command]
@@ -3691,6 +3831,7 @@ pub fn run() {
             import_video,
             start_translation,
             generate_summaries,
+            create_note,
             update_video_playback_position,
             trash_video,
             restore_video,

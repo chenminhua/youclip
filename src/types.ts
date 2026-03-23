@@ -77,6 +77,15 @@ export interface SummaryRecord {
   updated_at: string;
 }
 
+export interface NoteRecord {
+  id: string;
+  video_id: string;
+  timestamp_seconds: number;
+  content: string;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface LlmProfile {
   id: string;
   name: string;
@@ -96,6 +105,7 @@ export interface VideoDetail {
   transcript: TranscriptRecord | null;
   translations: TranslationRecord[];
   summaries: SummaryRecord[];
+  notes: NoteRecord[];
 }
 
 export interface ImportVideoResponse {

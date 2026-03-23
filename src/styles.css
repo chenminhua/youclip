@@ -179,7 +179,10 @@ select {
 .tab-panel-actions,
 .pane-body,
 .translations-stack,
-.summary-pane {
+.summary-pane,
+.notes-pane,
+.notes-list,
+.notes-composer {
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -908,6 +911,79 @@ select {
 
 .summary-pane {
   min-height: 100%;
+}
+
+.notes-pane {
+  min-height: 100%;
+  gap: 16px;
+}
+
+.notes-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 14px 92px 0 0;
+}
+
+.note-card {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+  padding: 16px 18px;
+  border-radius: 18px;
+  background: rgba(255, 250, 240, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.note-timestamp {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #f4c76d;
+  cursor: pointer;
+  font-size: 0.82rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.note-timestamp:hover,
+.note-timestamp:focus-visible {
+  color: #fff1cf;
+}
+
+.note-content {
+  min-width: 0;
+}
+
+.note-content p {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  color: rgba(245, 241, 232, 0.92);
+}
+
+.notes-composer {
+  flex: 0 0 auto;
+  padding: 0 92px 0 0;
+}
+
+.notes-composer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.notes-composer-header strong {
+  color: #fff1cf;
+  font-size: 0.9rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.notes-input {
+  min-height: 104px;
+  resize: vertical;
 }
 
 .summary-hero {

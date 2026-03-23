@@ -1,5 +1,6 @@
 import { FormEvent, PointerEvent as ReactPointerEvent, ReactNode, useEffect, useRef, useState } from "react";
 import {
+  createNote,
   generateSummaries,
   getAppSettings,
   getVideoDetail,
@@ -17,6 +18,7 @@ import {
 import type {
   AppSettings,
   LlmProfile,
+  NoteRecord,
   ProgressState,
   SummaryRecord,
   TimedTextSegment,
@@ -29,6 +31,7 @@ import type {
 
 type LibraryFilter = "all" | "new" | "deleted";
 type AppScreen = "library" | "settings";
+type ReadingTab = "transcript" | "translation" | "summary" | "notes";
 
 interface TranslationProgressEvent {
   video_id: string;
@@ -203,6 +206,29 @@ function formatDuration(durationSeconds: number | null): string {
   return `${minutes}:${seconds.toString().padStart(2, "0")}`;
 }
 
+function formatTimestamp(seconds: number): string {
+  const normalized = Math.max(0, Math.floor(seconds));
+  const hours = Math.floor(normalized / 3600);
+  const minutes = Math.floor((normalized % 3600) / 60);
+  const remainingSeconds = normalized % 60;
+
+  if (hours > 0) {
+    return `${hours}:${minutes.toString().padStart(2, "0")}:${remainingSeconds.toString().padStart(2, "0")}`;
+  }
+
+  return `${minutes}:${remainingSeconds.toString().padStart(2, "0")}`;
+}
+
+function sortNotesByTimestamp(notes: NoteRecord[]): NoteRecord[] {
+  return [...notes].sort((left, right) => {
+    if (left.timestamp_seconds !== right.timestamp_seconds) {
+      return left.timestamp_seconds - right.timestamp_seconds;
+    }
+
+    return Date.parse(left.created_at) - Date.parse(right.created_at);
+  });
+}
+
 function formatProgressValue(progress: ProgressState | null | undefined): {
   ratio: number;
   percentage: number;
@@ -285,6 +311,7 @@ function supportsEmbeddedYoutubePlayback(): boolean {
 
 interface VideoPlayerProps {
   video: VideoRecord;
+  seekToSeconds: number | null;
   onPlaybackPositionChange: (video: VideoRecord) => void;
   onPlaybackObservedChange: (seconds: number) => void;
   onError: (message: string) => void;
@@ -292,6 +319,7 @@ interface VideoPlayerProps {
 
 function VideoPlayer({
   video,
+  seekToSeconds,
   onPlaybackPositionChange,
   onPlaybackObservedChange,
   onError
@@ -306,6 +334,7 @@ function VideoPlayer({
   const onErrorRef = useRef(onError);
   const saveInFlightRef = useRef(false);
   const lastReportedSecondRef = useRef(Math.floor(video.playback_position_seconds));
+  const pollTickRef = useRef(0);
   const [playerSrc, setPlayerSrc] = useState(() => getEmbedUrl(video) ?? "");
 
   latestVideoRef.current = video;
@@ -317,6 +346,7 @@ function VideoPlayer({
     latestSavedPositionRef.current = video.playback_position_seconds;
     latestObservedPositionRef.current = video.playback_position_seconds;
     lastReportedSecondRef.current = Math.floor(video.playback_position_seconds);
+    pollTickRef.current = 0;
   }, [video.id, video.playback_position_seconds]);
 
   useEffect(() => {
@@ -373,8 +403,11 @@ function VideoPlayer({
 
       intervalId = window.setInterval(() => {
         postToPlayer({ event: "command", func: "getCurrentTime", args: [] });
-        void saveProgress();
-      }, 5000);
+        pollTickRef.current += 1;
+        if (pollTickRef.current % 5 === 0) {
+          void saveProgress();
+        }
+      }, 1000);
     };
 
     const stopPolling = () => {
@@ -468,6 +501,30 @@ function VideoPlayer({
       void saveProgress(latestObservedPositionRef.current);
     };
   }, [canEmbed, video.id, video.youtube_video_id]);
+
+  useEffect(() => {
+    if (!canEmbed || seekToSeconds === null) {
+      return;
+    }
+
+    const iframe = iframeRef.current;
+    if (!iframe) {
+      return;
+    }
+
+    const normalizedSeconds = Math.max(0, Math.floor(seekToSeconds));
+    latestObservedPositionRef.current = normalizedSeconds;
+    lastReportedSecondRef.current = normalizedSeconds;
+    onPlaybackObservedChangeRef.current(normalizedSeconds);
+
+    const payload = JSON.stringify({
+      event: "command",
+      func: "seekTo",
+      args: [normalizedSeconds, true]
+    });
+    iframe.contentWindow?.postMessage(payload, "https://www.youtube.com");
+    iframe.contentWindow?.postMessage(payload, "https://www.youtube-nocookie.com");
+  }, [canEmbed, seekToSeconds]);
 
   if (!canEmbed) {
     return (
@@ -700,7 +757,7 @@ export default function App() {
   const [libraryFilter, setLibraryFilter] = useState<LibraryFilter>("all");
   const [selectedVideoId, setSelectedVideoId] = useState<string | null>(null);
   const [detail, setDetail] = useState<VideoDetail | null>(null);
-  const [activeTab, setActiveTab] = useState<"transcript" | "translation" | "summary">("transcript");
+  const [activeTab, setActiveTab] = useState<ReadingTab>("transcript");
   const [settings, setSettings] = useState<AppSettings>({
     llm_profiles: [],
     translation_profile_id: null,
@@ -713,7 +770,7 @@ export default function App() {
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
   const [importing, setImporting] = useState(false);
-  const [importWithTranslation, setImportWithTranslation] = useState(true);
+  const [importWithTranslation, setImportWithTranslation] = useState(false);
   const [summaryRequestVideoId, setSummaryRequestVideoId] = useState<string | null>(null);
   const [translationRequestVideoId, setTranslationRequestVideoId] = useState<string | null>(null);
   const [summaryStatusesByVideoId, setSummaryStatusesByVideoId] = useState<
@@ -722,6 +779,9 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [copiedSectionKey, setCopiedSectionKey] = useState<string | null>(null);
   const [currentPlaybackSeconds, setCurrentPlaybackSeconds] = useState(0);
+  const [seekTargetSeconds, setSeekTargetSeconds] = useState<number | null>(null);
+  const [noteDraft, setNoteDraft] = useState("");
+  const [savingNote, setSavingNote] = useState(false);
   const [videoPaneCollapsed, setVideoPaneCollapsed] = useState(false);
   const [readingPaneCollapsed, setReadingPaneCollapsed] = useState(false);
   const [videoPaneRatio, setVideoPaneRatio] = useState(0.42);
@@ -757,6 +817,12 @@ export default function App() {
   useEffect(() => {
     setReadingSearchOpen(false);
     setReadingSearchActiveIndex(0);
+  }, [selectedVideoId]);
+
+  useEffect(() => {
+    setNoteDraft("");
+    setSavingNote(false);
+    setSeekTargetSeconds(null);
   }, [selectedVideoId]);
 
   useEffect(() => {
@@ -1261,7 +1327,7 @@ export default function App() {
     setError(null);
 
     try {
-      const response = await importVideo(url.trim(), importWithTranslation);
+      const response = await importVideo(url.trim(), importWithTranslation && hasTranslationProfileConfigured);
       setVideos((current) => mergeVideoRecord(current, response.video));
       setLibraryFilter("all");
       setSelectedVideoId(response.video.id);
@@ -1280,17 +1346,23 @@ export default function App() {
 
   function openImportModal() {
     setError(null);
-    setImportWithTranslation(true);
+    setImportWithTranslation(hasTranslationProfileConfigured);
     setIsImportModalOpen(true);
   }
 
   function closeImportModal() {
     setIsImportModalOpen(false);
     setUrl("");
-    setImportWithTranslation(true);
+    setImportWithTranslation(false);
   }
 
   async function handleStartTranslation(videoId: string) {
+    if (!settings.translation_profile_id) {
+      setError("Translation model is not configured. Open Settings and select a Translation LLM.");
+      setActiveScreen("settings");
+      return;
+    }
+
     setError(null);
     setTranslationRequestVideoId(videoId);
 
@@ -1352,6 +1424,12 @@ export default function App() {
   }
 
   async function handleGenerateSummaries(videoId: string) {
+    if (!settings.summary_profile_id) {
+      setError("Summary model is not configured. Open Settings and select a Summarize LLM.");
+      setActiveScreen("settings");
+      return;
+    }
+
     setError(null);
     setSummaryRequestVideoId(videoId);
 
@@ -1371,6 +1449,7 @@ export default function App() {
     : [];
   const transcriptText = detail?.transcript?.text.trim() ?? "";
   const transcriptCopyText = transcriptParagraphs.map((paragraph) => paragraph.text.trim()).filter(Boolean).join("\n\n");
+  const notes = sortNotesByTimestamp(detail?.notes ?? []);
   const translationParagraphs =
     detail?.translations.map((translation) => ({
       translation,
@@ -1390,9 +1469,19 @@ export default function App() {
     detail?.translations.some(
       (translation) => translation.status === "completed" && Boolean(translation.text.trim())
     ) ?? false;
+  const hasTranslationProfileConfigured = Boolean(settings.translation_profile_id);
+  const hasSummaryProfileConfigured = Boolean(settings.summary_profile_id);
+
+  useEffect(() => {
+    if (!hasTranslationProfileConfigured) {
+      setImportWithTranslation(false);
+    }
+  }, [hasTranslationProfileConfigured]);
+
   const canStartTranslation =
     Boolean(detail) &&
     transcriptIsReady &&
+    hasTranslationProfileConfigured &&
     !translationIsRunning &&
     translationRequestVideoId !== detail?.video.id;
   const sortedSummaries = [...(detail?.summaries ?? [])].sort((left, right) => {
@@ -1434,10 +1523,12 @@ export default function App() {
               ),
             0
           )
-        : visibleSummaries.reduce(
-            (total, summary) => total + countSearchMatches(summary.text, activeReadingSearchQuery),
-            0
-          );
+        : activeTab === "summary"
+          ? visibleSummaries.reduce(
+              (total, summary) => total + countSearchMatches(summary.text, activeReadingSearchQuery),
+              0
+            )
+          : notes.reduce((total, note) => total + countSearchMatches(note.content, activeReadingSearchQuery), 0);
   const activeReadingDisplayIndex =
     activeReadingMatchCount > 0 ? ((readingSearchActiveIndex % activeReadingMatchCount) + activeReadingMatchCount) % activeReadingMatchCount : 0;
   activeReadingMatchCountRef.current = activeReadingMatchCount;
@@ -1562,6 +1653,15 @@ export default function App() {
     });
   }
 
+  function jumpToPlaybackPosition(seconds: number) {
+    const normalizedSeconds = Math.max(0, Math.floor(seconds));
+    setCurrentPlaybackSeconds(normalizedSeconds);
+    setSeekTargetSeconds(null);
+    window.requestAnimationFrame(() => {
+      setSeekTargetSeconds(normalizedSeconds);
+    });
+  }
+
   function scrollToTranscriptPosition() {
     const targetIndex = findTimedParagraphIndex(transcriptParagraphs, currentPlaybackSeconds);
     if (targetIndex < 0) {
@@ -1614,6 +1714,39 @@ export default function App() {
     }
   }
 
+  async function handleCreateNote() {
+    if (!detail || savingNote) {
+      return;
+    }
+
+    const content = noteDraft.trim();
+    if (!content) {
+      return;
+    }
+
+    setSavingNote(true);
+    setError(null);
+
+    try {
+      const note = await createNote(detail.video.id, currentPlaybackSeconds, content);
+      setDetail((current) => {
+        if (!current || current.video.id !== note.video_id) {
+          return current;
+        }
+
+        return {
+          ...current,
+          notes: sortNotesByTimestamp([...current.notes.filter((currentNote) => currentNote.id !== note.id), note])
+        };
+      });
+      setNoteDraft("");
+    } catch (createNoteError) {
+      setError(getErrorMessage(createNoteError));
+    } finally {
+      setSavingNote(false);
+    }
+  }
+
   function renderReadingWindowControls() {
     return (
       <div className="window-controls" aria-label="Reading layout controls">
@@ -1642,6 +1775,30 @@ export default function App() {
         />
       </div>
     );
+  }
+
+  function openSettingsForMissingProfile(target: "translation" | "summary") {
+    setError(
+      target === "translation"
+        ? "Translation model is not configured. Open Settings and select a Translation LLM."
+        : "Summary model is not configured. Open Settings and select a Summarize LLM."
+    );
+    setActiveScreen("settings");
+  }
+
+  function handleTabChange(nextTab: ReadingTab) {
+    if (nextTab === "translation" && !hasTranslationProfileConfigured) {
+      openSettingsForMissingProfile("translation");
+      return;
+    }
+
+    if (nextTab === "summary" && !hasSummaryProfileConfigured) {
+      openSettingsForMissingProfile("summary");
+      return;
+    }
+
+    setError(null);
+    setActiveTab(nextTab);
   }
 
   function renderReadingActions() {
@@ -1785,6 +1942,54 @@ export default function App() {
         >
           Done
         </button>
+      </div>
+    );
+  }
+
+  function renderNotesPane() {
+    return (
+      <div className="notes-pane">
+        <div className="notes-list" role="list" aria-label="Video notes">
+          {notes.length ? (
+            notes.map((note) => (
+              <article key={note.id} className="note-card" role="listitem">
+                <button
+                  className="note-timestamp"
+                  type="button"
+                  onClick={() => jumpToPlaybackPosition(note.timestamp_seconds)}
+                >
+                  {formatTimestamp(note.timestamp_seconds)}
+                </button>
+                <div className="note-content">
+                  <p>{renderHighlightedText(note.content)}</p>
+                </div>
+              </article>
+            ))
+          ) : (
+            <p className="empty-state">No notes yet. Press Enter to capture a note at the current playback time.</p>
+          )}
+        </div>
+
+        <div className="notes-composer">
+          <div className="notes-composer-header">
+            <span className="eyebrow">Current Timestamp</span>
+            <strong>{formatTimestamp(currentPlaybackSeconds)}</strong>
+          </div>
+          <textarea
+            className="text-input notes-input"
+            value={noteDraft}
+            onChange={(event) => setNoteDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.shiftKey) {
+                event.preventDefault();
+                void handleCreateNote();
+              }
+            }}
+            placeholder="Write a note. Enter to save, Shift+Enter for a new line."
+            rows={3}
+            disabled={!detail || savingNote}
+          />
+        </div>
       </div>
     );
   }
@@ -2111,6 +2316,7 @@ export default function App() {
                   <VideoPlayer
                     key={detail?.video.id}
                     video={detail!.video}
+                    seekToSeconds={seekTargetSeconds}
                     onPlaybackPositionChange={handlePlaybackPositionChange}
                     onPlaybackObservedChange={setCurrentPlaybackSeconds}
                     onError={(message) => setError(message)}
@@ -2165,7 +2371,7 @@ export default function App() {
                         role="tab"
                         aria-selected={activeTab === "translation"}
                         className={`tab-button ${activeTab === "translation" ? "active" : ""}`}
-                        onClick={() => setActiveTab("translation")}
+                        onClick={() => handleTabChange("translation")}
                       >
                         Translation
                       </button>
@@ -2174,9 +2380,18 @@ export default function App() {
                         role="tab"
                         aria-selected={activeTab === "summary"}
                         className={`tab-button ${activeTab === "summary" ? "active" : ""}`}
-                        onClick={() => setActiveTab("summary")}
+                        onClick={() => handleTabChange("summary")}
                       >
                         Summary
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={activeTab === "notes"}
+                        className={`tab-button ${activeTab === "notes" ? "active" : ""}`}
+                        onClick={() => handleTabChange("notes")}
+                      >
+                        Notes
                       </button>
                     </div>
                   </div>
@@ -2274,7 +2489,7 @@ export default function App() {
                           </div>
                         )}
                       </>
-                    ) : (
+                    ) : activeTab === "summary" ? (
                       <div className="summary-pane">
                       {!hasAnySummaries ? (
                         <div className="summary-hero panel-empty-actions">
@@ -2336,6 +2551,8 @@ export default function App() {
                           </div>
                         ) : null}
                       </div>
+                    ) : (
+                      renderNotesPane()
                     )}
                   </div>
                 </div>
@@ -2383,10 +2600,14 @@ export default function App() {
                   id="import-translate"
                   type="checkbox"
                   checked={importWithTranslation}
+                  disabled={!hasTranslationProfileConfigured}
                   onChange={(event) => setImportWithTranslation(event.target.checked)}
                 />
                 <span>Translate after transcript is ready</span>
               </label>
+              {!hasTranslationProfileConfigured ? (
+                <p className="empty-state">Configure a Translation LLM in Settings to enable auto-translate on import.</p>
+              ) : null}
               <div className="modal-actions">
                 <button className="secondary-button" type="button" onClick={closeImportModal} disabled={importing}>
                   Cancel
