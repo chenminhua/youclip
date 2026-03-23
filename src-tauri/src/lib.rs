@@ -15,7 +15,7 @@ use reqwest::blocking::Client;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{webview::WebviewWindowBuilder, AppHandle, Emitter, Manager, State, WebviewUrl};
 use url::Url;
 use uuid::Uuid;
 
@@ -123,6 +123,7 @@ struct TimedTextSegment {
 }
 
 const DEFAULT_TARGET_LANGUAGE: &str = "zh-CN";
+const LOCALHOST_PLUGIN_PORT: u16 = 43123;
 const TRANSCRIPT_PROGRESS_TOTAL_STEPS: u32 = 4;
 const TRANSLATION_CHUNK_LIMIT: usize = 2_000;
 const TRANSLATION_REQUEST_TIMEOUT_SECS: u64 = 120;
@@ -3390,6 +3391,32 @@ fn mark_video_new(video_id: String, state: State<'_, AppState>) -> Result<VideoR
 }
 
 #[tauri::command]
+fn open_url_in_browser(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("URL is required.".to_string());
+    }
+
+    let parsed = Url::parse(trimmed).map_err(|error| format!("Invalid URL: {error}"))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        _ => return Err("Only http and https URLs can be opened.".to_string()),
+    }
+
+    Command::new("open")
+        .arg(trimmed)
+        .status()
+        .map_err(|error| format!("Failed to launch browser: {error}"))
+        .and_then(|status| {
+            if status.success() {
+                Ok(())
+            } else {
+                Err(format!("Browser exited with status {status}."))
+            }
+        })
+}
+
+#[tauri::command]
 fn import_video(
     url: String,
     auto_translate: bool,
@@ -3621,13 +3648,39 @@ fn generate_summaries(
 pub fn run() {
     let storage = Storage::open().expect("failed to initialize local storage");
 
-    tauri::Builder::default()
+    #[cfg(debug_assertions)]
+    let builder = tauri::Builder::default().manage(AppState {
+        storage: Arc::new(storage),
+    });
+
+    #[cfg(not(debug_assertions))]
+    let builder = tauri::Builder::default()
         .manage(AppState {
             storage: Arc::new(storage),
         })
+        .plugin(tauri_plugin_localhost::Builder::new(LOCALHOST_PLUGIN_PORT).build());
+
+    builder
         .setup(|app| {
             let state = app.state::<AppState>();
             resume_incomplete_translations(&app.handle().clone(), &state.storage);
+
+            let window_url = if cfg!(debug_assertions) {
+                WebviewUrl::External("http://localhost:1420".parse().expect("invalid dev URL"))
+            } else {
+                WebviewUrl::External(
+                    format!("http://localhost:{LOCALHOST_PLUGIN_PORT}")
+                        .parse()
+                        .expect("invalid localhost plugin URL"),
+                )
+            };
+
+            WebviewWindowBuilder::new(app, "main", window_url)
+                .title("YouClip")
+                .inner_size(1440.0, 960.0)
+                .resizable(true)
+                .build()?;
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -3642,7 +3695,8 @@ pub fn run() {
             trash_video,
             restore_video,
             mark_video_done,
-            mark_video_new
+            mark_video_new,
+            open_url_in_browser
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

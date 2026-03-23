@@ -1,0 +1,59 @@
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" fill="none" xmlns="http://www.w3.org/2000/svg">
+<rect width="1024" height="1024" rx="228" fill="url(#bg)"/>
+<rect x="18" y="18" width="988" height="988" rx="210" stroke="url(#rim)" stroke-width="20"/>
+<circle cx="804" cy="204" r="236" fill="url(#glow)" opacity="0.72"/>
+<circle cx="180" cy="858" r="276" fill="url(#glow2)" opacity="0.42"/>
+<path d="M284 246C284 217.281 307.281 194 336 194H605.078C618.858 194 632.074 199.473 641.822 209.221L772.779 340.178C782.527 349.926 788 363.142 788 376.922V688C788 716.719 764.719 740 736 740H336C307.281 740 284 716.719 284 688V246Z" fill="url(#cardShadow)" opacity="0.25"/>
+<path d="M260 226C260 197.281 283.281 174 312 174H587.765C601.549 174 614.768 179.475 624.516 189.227L778.773 343.484C788.525 353.232 794 366.451 794 380.235V712C794 740.719 770.719 764 742 764H312C283.281 764 260 740.719 260 712V226Z" fill="url(#card)" stroke="url(#cardStroke)" stroke-width="16"/>
+<path d="M590 174V308C590 336.719 613.281 360 642 360H794" fill="url(#fold)" fill-opacity="0.8"/>
+<path d="M590 174V308C590 336.719 613.281 360 642 360H794" stroke="url(#foldStroke)" stroke-width="16" stroke-linejoin="round"/>
+<path d="M428 412C428 392.118 450.156 380.204 466.784 391.225L635.403 503.016C650.324 512.909 650.324 534.836 635.403 544.729L466.784 656.52C450.156 667.541 428 655.627 428 635.745V412Z" fill="url(#play)"/>
+<rect x="356" y="804" width="342" height="26" rx="13" fill="url(#underline)" opacity="0.92"/>
+<defs>
+<linearGradient id="bg" x1="120" y1="60" x2="876" y2="952" gradientUnits="userSpaceOnUse">
+<stop stop-color="#09111F"/>
+<stop offset="0.45" stop-color="#12314C"/>
+<stop offset="1" stop-color="#0A7B78"/>
+</linearGradient>
+<linearGradient id="rim" x1="104" y1="62" x2="874" y2="960" gradientUnits="userSpaceOnUse">
+<stop stop-color="white" stop-opacity="0.3"/>
+<stop offset="1" stop-color="white" stop-opacity="0.06"/>
+</linearGradient>
+<radialGradient id="glow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(804 204) rotate(90) scale(236)">
+<stop stop-color="#5BE7FF"/>
+<stop offset="1" stop-color="#5BE7FF" stop-opacity="0"/>
+</radialGradient>
+<radialGradient id="glow2" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(180 858) rotate(90) scale(276)">
+<stop stop-color="#6FFFB0"/>
+<stop offset="1" stop-color="#6FFFB0" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="card" x1="316" y1="174" x2="744" y2="764" gradientUnits="userSpaceOnUse">
+<stop stop-color="#F8FCFF"/>
+<stop offset="1" stop-color="#D8E5F3"/>
+</linearGradient>
+<linearGradient id="cardStroke" x1="276" y1="192" x2="766" y2="764" gradientUnits="userSpaceOnUse">
+<stop stop-color="white" stop-opacity="0.85"/>
+<stop offset="1" stop-color="white" stop-opacity="0.28"/>
+</linearGradient>
+<linearGradient id="cardShadow" x1="284" y1="246" x2="788" y2="740" gradientUnits="userSpaceOnUse">
+<stop stop-color="#02060C"/>
+<stop offset="1" stop-color="#0B2236"/>
+</linearGradient>
+<linearGradient id="fold" x1="612" y1="190" x2="794" y2="360" gradientUnits="userSpaceOnUse">
+<stop stop-color="#D6E4F3"/>
+<stop offset="1" stop-color="#B5CAE2"/>
+</linearGradient>
+<linearGradient id="foldStroke" x1="612" y1="186" x2="782" y2="360" gradientUnits="userSpaceOnUse">
+<stop stop-color="white" stop-opacity="0.65"/>
+<stop offset="1" stop-color="white" stop-opacity="0.18"/>
+</linearGradient>
+<linearGradient id="play" x1="446" y1="390" x2="644" y2="643" gradientUnits="userSpaceOnUse">
+<stop stop-color="#00A3FF"/>
+<stop offset="1" stop-color="#00D3A7"/>
+</linearGradient>
+<linearGradient id="underline" x1="356" y1="817" x2="698" y2="817" gradientUnits="userSpaceOnUse">
+<stop stop-color="#0E2538" stop-opacity="0.48"/>
+<stop offset="1" stop-color="#0E2538" stop-opacity="0.18"/>
+</linearGradient>
+</defs>
+</svg>

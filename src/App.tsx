@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useRef, useState } from "react";
+import { FormEvent, PointerEvent as ReactPointerEvent, useEffect, useRef, useState } from "react";
 import {
   generateSummaries,
   getAppSettings,
@@ -7,6 +7,7 @@ import {
   listVideos,
   markVideoDone,
   markVideoNew,
+  openUrlInBrowser,
   restoreVideo,
   saveAppSettings,
   startTranslation,
@@ -214,9 +215,12 @@ function getEmbedUrl(video: VideoRecord | null | undefined): string | null {
   const params = new URLSearchParams({
     rel: "0",
     enablejsapi: "1",
-    playsinline: "1",
-    origin: window.location.origin
+    playsinline: "1"
   });
+
+  if (supportsEmbeddedYoutubePlayback()) {
+    params.set("origin", window.location.origin);
+  }
 
   const startAt = Math.max(0, Math.floor(video.playback_position_seconds));
   if (startAt > 0) {
@@ -224,6 +228,15 @@ function getEmbedUrl(video: VideoRecord | null | undefined): string | null {
   }
 
   return `https://www.youtube-nocookie.com/embed/${video.youtube_video_id}?${params.toString()}`;
+}
+
+function supportsEmbeddedYoutubePlayback(): boolean {
+  const { protocol, hostname } = window.location;
+  if (protocol !== "http:" && protocol !== "https:") {
+    return false;
+  }
+
+  return hostname !== "tauri.localhost";
 }
 
 interface VideoPlayerProps {
@@ -239,6 +252,7 @@ function VideoPlayer({
   onPlaybackObservedChange,
   onError
 }: VideoPlayerProps) {
+  const canEmbed = supportsEmbeddedYoutubePlayback();
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const latestVideoRef = useRef(video);
   const latestSavedPositionRef = useRef(video.playback_position_seconds);
@@ -266,6 +280,10 @@ function VideoPlayer({
   }, [video.id]);
 
   useEffect(() => {
+    if (!canEmbed) {
+      return;
+    }
+
     const iframe = iframeRef.current;
     if (!iframe || !video.youtube_video_id) {
       return;
@@ -405,7 +423,29 @@ function VideoPlayer({
       window.removeEventListener("beforeunload", handleBeforeUnload);
       void saveProgress(latestObservedPositionRef.current);
     };
-  }, [video.id, video.youtube_video_id]);
+  }, [canEmbed, video.id, video.youtube_video_id]);
+
+  if (!canEmbed) {
+    return (
+      <div className="video-empty-state video-player-fallback">
+        <span className="eyebrow">Video Player</span>
+        <h2>{video.title || "Watch on YouTube"}</h2>
+        <p>
+          The packaged macOS app runs inside a Tauri WebView, and YouTube rejects that embedded
+          player request with error 153. Open the video in your browser to watch it reliably.
+        </p>
+        <div className="video-player-fallback-actions">
+          <button
+            className="secondary-button"
+            type="button"
+            onClick={() => void openUrlInBrowser(video.youtube_url).catch((error) => onError(getErrorMessage(error)))}
+          >
+            Open on YouTube
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <iframe
@@ -603,8 +643,17 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [copiedSectionKey, setCopiedSectionKey] = useState<string | null>(null);
   const [currentPlaybackSeconds, setCurrentPlaybackSeconds] = useState(0);
+  const [videoPaneCollapsed, setVideoPaneCollapsed] = useState(false);
+  const [readingPaneCollapsed, setReadingPaneCollapsed] = useState(false);
+  const [videoPaneRatio, setVideoPaneRatio] = useState(0.42);
   const transcriptParagraphRefs = useRef<Array<HTMLParagraphElement | null>>([]);
   const translationParagraphRefs = useRef<Record<string, Array<HTMLParagraphElement | null>>>({});
+  const detailLayoutRef = useRef<HTMLDivElement | null>(null);
+  const resizeDragStateRef = useRef<{
+    pointerId: number;
+    boundsTop: number;
+    boundsHeight: number;
+  } | null>(null);
 
   useEffect(() => {
     void reloadVideos();
@@ -795,6 +844,51 @@ export default function App() {
   }, [detail?.video.id, detail?.video.playback_position_seconds]);
 
   useEffect(() => {
+    const handlePointerMove = (event: PointerEvent) => {
+      const dragState = resizeDragStateRef.current;
+      if (!dragState) {
+        return;
+      }
+
+      const rawRatio = (event.clientY - dragState.boundsTop) / dragState.boundsHeight;
+      const nextRatio = Math.min(0.78, Math.max(0.22, rawRatio));
+      setVideoPaneRatio(nextRatio);
+    };
+
+    const stopDragging = (pointerId?: number) => {
+      if (!resizeDragStateRef.current) {
+        return;
+      }
+
+      if (typeof pointerId === "number" && resizeDragStateRef.current.pointerId !== pointerId) {
+        return;
+      }
+
+      resizeDragStateRef.current = null;
+      document.body.classList.remove("is-resizing-panels");
+    };
+
+    const handlePointerUp = (event: PointerEvent) => {
+      stopDragging(event.pointerId);
+    };
+
+    const handlePointerCancel = (event: PointerEvent) => {
+      stopDragging(event.pointerId);
+    };
+
+    window.addEventListener("pointermove", handlePointerMove);
+    window.addEventListener("pointerup", handlePointerUp);
+    window.addEventListener("pointercancel", handlePointerCancel);
+
+    return () => {
+      window.removeEventListener("pointermove", handlePointerMove);
+      window.removeEventListener("pointerup", handlePointerUp);
+      window.removeEventListener("pointercancel", handlePointerCancel);
+      document.body.classList.remove("is-resizing-panels");
+    };
+  }, []);
+
+  useEffect(() => {
     if (!summaryRequestVideoId) {
       return;
     }
@@ -939,6 +1033,56 @@ export default function App() {
       };
     });
   }
+
+  function handleReadingLayout(mode: "maximize" | "minimize" | "restore") {
+    if (mode === "maximize") {
+      setVideoPaneCollapsed(true);
+      setReadingPaneCollapsed(false);
+      return;
+    }
+
+    if (mode === "minimize") {
+      setReadingPaneCollapsed(true);
+      setVideoPaneCollapsed(false);
+      return;
+    }
+
+    setVideoPaneCollapsed(false);
+    setReadingPaneCollapsed(false);
+  }
+
+  function handleResizePointerDown(event: ReactPointerEvent<HTMLButtonElement>) {
+    if (videoPaneCollapsed || readingPaneCollapsed) {
+      return;
+    }
+
+    const layoutElement = detailLayoutRef.current;
+    if (!layoutElement) {
+      return;
+    }
+
+    const bounds = layoutElement.getBoundingClientRect();
+    if (bounds.height <= 0) {
+      return;
+    }
+
+    resizeDragStateRef.current = {
+      pointerId: event.pointerId,
+      boundsTop: bounds.top,
+      boundsHeight: bounds.height
+    };
+
+    event.currentTarget.setPointerCapture(event.pointerId);
+    document.body.classList.add("is-resizing-panels");
+  }
+
+  const detailPaneClassName = [
+    "detail-layout",
+    videoPaneCollapsed ? "video-collapsed" : "",
+    readingPaneCollapsed ? "reading-collapsed" : ""
+  ]
+    .filter(Boolean)
+    .join(" ");
 
   function handleRemoveProfile(profileId: string) {
     setSettings((current) => {
@@ -1099,6 +1243,7 @@ export default function App() {
       translation,
       paragraphs: buildTranscriptParagraphs(translation.text)
     })) ?? [];
+  const primaryTranslation = translationParagraphs[0] ?? null;
   const transcriptIsPending =
     detail?.transcript != null &&
     detail.transcript.fetch_status !== "completed" &&
@@ -1108,6 +1253,10 @@ export default function App() {
   const translationIsRunning = detail?.translations.some(
     (translation) => translation.status === "pending" || translation.status === "running"
   ) ?? false;
+  const hasCompletedTranslation =
+    detail?.translations.some(
+      (translation) => translation.status === "completed" && Boolean(translation.text.trim())
+    ) ?? false;
   const canStartTranslation =
     Boolean(detail) &&
     transcriptIsReady &&
@@ -1123,6 +1272,7 @@ export default function App() {
   const visibleSummaries = sortedSummaries.filter(
     (summary) => summary.status === "completed" || summary.status === "failed"
   );
+  const primarySummary = visibleSummaries[0] ?? null;
   const hasAnySummaries = sortedSummaries.length > 0;
   const summaryHasReturned = visibleSummaries.length > 0;
   const summaryIsGenerating =
@@ -1213,46 +1363,109 @@ export default function App() {
     }
   }
 
-  function renderDetailActions(video: VideoRecord) {
-    if (video.library_state === "new") {
-      return (
-        <>
-          <button className="secondary-button" type="button" onClick={() => void handleMarkVideoDone(video.id)}>
-            Done
-          </button>
-          <button
-            className="secondary-button destructive-button"
-            type="button"
-            onClick={() => void handleTrashVideo(video.id)}
-          >
-            Delete
-          </button>
-        </>
-      );
-    }
-
-    if (video.library_state === "done") {
-      return (
-        <>
-          <button className="secondary-button" type="button" onClick={() => void handleMarkVideoNew(video.id)}>
-            Undo
-          </button>
-          <button
-            className="secondary-button destructive-button"
-            type="button"
-            onClick={() => void handleTrashVideo(video.id)}
-          >
-            Delete
-          </button>
-        </>
-      );
-    }
-
+  function renderReadingWindowControls() {
     return (
-      <button className="secondary-button" type="button" onClick={() => void handleRestoreVideo(video.id)}>
-        Restore
-      </button>
+      <div className="window-controls" aria-label="Reading layout controls">
+        <button
+          className={`window-control window-control-close ${readingPaneCollapsed ? "active" : ""}`}
+          type="button"
+          onClick={() => handleReadingLayout("minimize")}
+          aria-label="Minimize text panel"
+          title="Minimize text panel"
+        />
+        <button
+          className={`window-control window-control-maximize ${videoPaneCollapsed ? "active" : ""}`}
+          type="button"
+          onClick={() => handleReadingLayout("maximize")}
+          aria-label="Maximize text panel"
+          title="Maximize text panel"
+        />
+        <button
+          className={`window-control window-control-restore ${
+            !videoPaneCollapsed && !readingPaneCollapsed ? "active" : ""
+          }`}
+          type="button"
+          onClick={() => handleReadingLayout("restore")}
+          aria-label="Restore split view"
+          title="Restore split view"
+        />
+      </div>
     );
+  }
+
+  function renderReadingActions() {
+    if (activeTab === "transcript") {
+      return (
+        <div className="reading-floating-actions">
+          {transcriptText ? (
+            <button
+              className="secondary-button jump-button"
+              type="button"
+              onClick={() => void handleCopyContent("transcript", transcriptCopyText)}
+            >
+              {copiedSectionKey === "transcript" ? "Copied" : "Copy"}
+            </button>
+          ) : null}
+          <button
+            className="secondary-button jump-button"
+            type="button"
+            onClick={scrollToTranscriptPosition}
+            disabled={!transcriptParagraphs.length}
+            aria-label="Jump to current playback position"
+          >
+            Now
+          </button>
+        </div>
+      );
+    }
+
+    if (activeTab === "translation" && primaryTranslation) {
+      return (
+        <div className="reading-floating-actions">
+          {primaryTranslation.translation.text.trim() ? (
+            <button
+              className="secondary-button jump-button"
+              type="button"
+              onClick={() =>
+                void handleCopyContent(
+                  `translation-${primaryTranslation.translation.id}`,
+                  primaryTranslation.translation.text
+                )
+              }
+            >
+              {copiedSectionKey === `translation-${primaryTranslation.translation.id}` ? "Copied" : "Copy"}
+            </button>
+          ) : null}
+          <button
+            className="secondary-button jump-button"
+            type="button"
+            onClick={() =>
+              scrollToTranslationPosition(primaryTranslation.translation.id, primaryTranslation.paragraphs.length)
+            }
+            disabled={!primaryTranslation.paragraphs.length}
+            aria-label="Jump to current playback position"
+          >
+            Now
+          </button>
+        </div>
+      );
+    }
+
+    if (activeTab === "summary" && primarySummary?.text.trim()) {
+      return (
+        <div className="reading-floating-actions">
+          <button
+            className="secondary-button jump-button"
+            type="button"
+            onClick={() => void handleCopyContent(`summary-${primarySummary.id}`, primarySummary.text)}
+          >
+            {copiedSectionKey === `summary-${primarySummary.id}` ? "Copied" : "Copy"}
+          </button>
+        </div>
+      );
+    }
+
+    return null;
   }
 
   function formatLibraryStateLabel(libraryState: VideoLibraryState): string {
@@ -1507,256 +1720,254 @@ export default function App() {
 
       {activeScreen === "settings" ? renderSettingsScreen() : (
       <section className="content-pane detail-pane">
-        {detail ? <div className="detail-header-actions">{renderDetailActions(detail.video)}</div> : null}
-
-        <div className="video-card">
-          {embedUrl ? (
-            <VideoPlayer
-              key={detail?.video.id}
-              video={detail!.video}
-              onPlaybackPositionChange={handlePlaybackPositionChange}
-              onPlaybackObservedChange={setCurrentPlaybackSeconds}
-              onError={(message) => setError(message)}
-            />
-          ) : (
-            <div className="video-empty-state">
-              <span className="eyebrow">Video Player</span>
-              <h2>{detail?.video.title ?? "Select a video"}</h2>
-              <p>{detail ? "This record does not have a playable YouTube video id yet." : "Select a video to start playback."}</p>
-            </div>
-          )}
-        </div>
-
-        <div className="detail-content">
-          <div className="detail-tabs">
-            <div className="tab-switcher" role="tablist" aria-label="Video content">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === "transcript"}
-                className={`tab-button ${activeTab === "transcript" ? "active" : ""}`}
-                onClick={() => setActiveTab("transcript")}
-              >
-                Transcript
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === "translation"}
-                className={`tab-button ${activeTab === "translation" ? "active" : ""}`}
-                onClick={() => setActiveTab("translation")}
-              >
-                Translation
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === "summary"}
-                className={`tab-button ${activeTab === "summary" ? "active" : ""}`}
-                onClick={() => setActiveTab("summary")}
-              >
-                Summary
-              </button>
-            </div>
-          </div>
-
-          <div
-            className={`pane-body ${activeTab === "translation" || activeTab === "summary" ? "translations-stack" : ""}`}
-          >
-            {activeTab === "transcript" ? (
-              detail?.transcript ? (
-                <article className="document-card reading-card">
-                  <ProgressHeader
-                    title="Transcript"
-                    progress={detail.transcript.progress}
-                    status={detail.transcript.fetch_status}
-                    wordCount={detail.transcript.word_count}
-                    durationMs={detail.transcript.duration_ms}
-                    error={detail.transcript.fetch_status === "failed" ? detail.transcript.fetch_error : null}
+        <div ref={detailLayoutRef} className={detailPaneClassName}>
+          {!videoPaneCollapsed ? (
+            <section
+              className="detail-section detail-section-video"
+              style={!readingPaneCollapsed ? { flex: `${videoPaneRatio} 1 0` } : undefined}
+            >
+              <div className="video-card">
+                {embedUrl ? (
+                  <VideoPlayer
+                    key={detail?.video.id}
+                    video={detail!.video}
+                    onPlaybackPositionChange={handlePlaybackPositionChange}
+                    onPlaybackObservedChange={setCurrentPlaybackSeconds}
+                    onError={(message) => setError(message)}
                   />
-                  <div className="reading-card-toolbar">
-                    {transcriptText ? (
-                      <button
-                        className="secondary-button jump-button"
-                        type="button"
-                        onClick={() => void handleCopyContent("transcript", transcriptCopyText)}
-                      >
-                        {copiedSectionKey === "transcript" ? "Copied" : "Copy"}
-                      </button>
-                    ) : null}
-                    <button
-                      className="secondary-button jump-button"
-                      type="button"
-                      onClick={scrollToTranscriptPosition}
-                      disabled={!transcriptParagraphs.length}
-                    >
-                      Jump to now
-                    </button>
-                  </div>
-                  <div className="reading-flow">
-                    {transcriptParagraphs.map((paragraph, index) => (
-                      <p
-                        key={paragraph.id}
-                        ref={(element) => {
-                          transcriptParagraphRefs.current[index] = element;
-                        }}
-                      >
-                        {paragraph.text}
-                      </p>
-                    ))}
-                  </div>
-                </article>
-              ) : (
-                <p className="empty-state">Transcript content will appear here after import.</p>
-              )
-            ) : activeTab === "translation" ? (
-              <>
-                <div className="tab-panel-actions">
-                  <button
-                    className="primary-button"
-                    type="button"
-                    onClick={() => detail && void handleStartTranslation(detail.video.id)}
-                    disabled={!canStartTranslation}
-                  >
-                    {translationRequestVideoId === detail?.video.id || translationIsRunning
-                      ? "Translating..."
-                      : "Translate"}
-                  </button>
-                </div>
-                {translationParagraphs.length ? (
-                  translationParagraphs.map((translation) => (
-                    <article key={translation.translation.id} className="document-card reading-card">
-                      <ProgressHeader
-                        title="Translation"
-                        progress={translation.translation.progress}
-                        status={translation.translation.status}
-                        wordCount={translation.translation.word_count}
-                        durationMs={translation.translation.duration_ms}
-                        error={translation.translation.status === "failed" ? translation.translation.error_message : null}
-                      />
-                      <div className="reading-card-toolbar">
-                        {translation.translation.text.trim() ? (
-                          <button
-                            className="secondary-button jump-button"
-                            type="button"
-                            onClick={() =>
-                              void handleCopyContent(
-                                `translation-${translation.translation.id}`,
-                                translation.translation.text
-                              )
-                            }
-                          >
-                            {copiedSectionKey === `translation-${translation.translation.id}` ? "Copied" : "Copy"}
-                          </button>
-                        ) : null}
-                        <button
-                          className="secondary-button jump-button"
-                          type="button"
-                          onClick={() =>
-                            scrollToTranslationPosition(translation.translation.id, translation.paragraphs.length)
-                          }
-                          disabled={!translation.paragraphs.length}
-                        >
-                          Jump to now
-                        </button>
-                      </div>
-                      <div className="reading-flow">
-                        {translation.paragraphs.map((paragraph, index) => (
-                          <p
-                            key={`${translation.translation.id}-${index}`}
-                            ref={(element) => {
-                              const refs = translationParagraphRefs.current[translation.translation.id] ?? [];
-                              refs[index] = element;
-                              translationParagraphRefs.current[translation.translation.id] = refs;
-                            }}
-                          >
-                            {paragraph}
-                          </p>
-                        ))}
-                      </div>
-                    </article>
-                  ))
-                ) : transcriptIsPending ? (
-                  <p className="empty-state">Waiting for the transcript to be completed.</p>
                 ) : (
-                  <p className="empty-state">No translation variants yet.</p>
+                  <div className="video-empty-state">
+                    <span className="eyebrow">Video Player</span>
+                    <h2>{detail?.video.title ?? "Select a video"}</h2>
+                    <p>
+                      {detail
+                        ? "This record does not have a playable YouTube video id yet."
+                        : "Select a video to start playback."}
+                    </p>
+                  </div>
                 )}
-              </>
-            ) : (
-              <div className="summary-pane">
-                {!hasAnySummaries ? (
-                  <div className="summary-hero">
-                    <button
-                      className="primary-button"
-                      type="button"
-                      onClick={() => detail && void handleGenerateSummaries(detail.video.id)}
-                      disabled={!detail || !transcriptIsReady || summaryIsGenerating}
-                    >
-                      {summaryIsGenerating ? "Generating..." : "Generate summary"}
-                    </button>
-                  </div>
-                ) : null}
+              </div>
+            </section>
+          ) : null}
 
-                {!summaryHasReturned && summaryIsGenerating ? (
-                  <div className="summary-loading" aria-live="polite">
-                    <span className="summary-spinner" aria-hidden="true" />
-                    <p className="empty-state">Summaries are being generated.</p>
-                  </div>
-                ) : null}
+          {!videoPaneCollapsed && !readingPaneCollapsed ? (
+            <button
+              type="button"
+              className="detail-resize-handle"
+              onPointerDown={handleResizePointerDown}
+              aria-label="Resize video and reading panes"
+            >
+              <span />
+            </button>
+          ) : null}
 
-                {!summaryHasReturned && !summaryIsGenerating ? (
-                  <p className="empty-state summary-empty">
-                    Generate summary to create a concise overview for this video.
-                  </p>
-                ) : null}
-
-                {visibleSummaries.map((summary) => (
-                  <article key={summary.id} className="document-card reading-card summary-card">
-                    <div className="summary-card-header">
-                      <span className="eyebrow">
-                        {summary.source_kind === "transcript" ? "Transcript Summary" : "Translation Summary"}
-                      </span>
-                      <span className="summary-language">{summary.source_language}</span>
+          <section
+            className={`detail-section detail-section-reading ${readingPaneCollapsed ? "collapsed" : ""}`}
+            style={!videoPaneCollapsed && !readingPaneCollapsed ? { flex: `${1 - videoPaneRatio} 1 0` } : undefined}
+          >
+            {!readingPaneCollapsed ? (
+              <div className="detail-content reading-shell">
+                <div className="detail-tabs reading-shell-header">
+                  <div className="detail-tabs-row">
+                    {renderReadingWindowControls()}
+                    <div className="tab-switcher" role="tablist" aria-label="Video content">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={activeTab === "transcript"}
+                        className={`tab-button ${activeTab === "transcript" ? "active" : ""}`}
+                        onClick={() => setActiveTab("transcript")}
+                      >
+                        Transcript
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={activeTab === "translation"}
+                        className={`tab-button ${activeTab === "translation" ? "active" : ""}`}
+                        onClick={() => setActiveTab("translation")}
+                      >
+                        Translation
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={activeTab === "summary"}
+                        className={`tab-button ${activeTab === "summary" ? "active" : ""}`}
+                        onClick={() => setActiveTab("summary")}
+                      >
+                        Summary
+                      </button>
                     </div>
-                    {summary.text.trim() ? (
-                      <div className="reading-card-toolbar summary-card-toolbar">
-                        <button
-                          className="secondary-button jump-button"
-                          type="button"
-                          onClick={() => void handleCopyContent(`summary-${summary.id}`, summary.text)}
-                        >
-                          {copiedSectionKey === `summary-${summary.id}` ? "Copied" : "Copy"}
-                        </button>
+                  </div>
+                </div>
+
+                <div
+                  className={`pane-body reading-pane-body ${
+                    activeTab === "translation" || activeTab === "summary" ? "translations-stack" : ""
+                  }`}
+                >
+                  {renderReadingActions()}
+                  <div className="reading-scroll-area">
+                    {activeTab === "transcript" ? (
+                      detail?.transcript ? (
+                        <article className="reading-surface">
+                          <ProgressHeader
+                            title="Transcript"
+                            progress={detail.transcript.progress}
+                            status={detail.transcript.fetch_status}
+                            wordCount={detail.transcript.word_count}
+                            durationMs={detail.transcript.duration_ms}
+                            error={detail.transcript.fetch_status === "failed" ? detail.transcript.fetch_error : null}
+                          />
+                          <div className="reading-flow">
+                            {transcriptParagraphs.map((paragraph, index) => (
+                              <p
+                                key={paragraph.id}
+                                ref={(element) => {
+                                  transcriptParagraphRefs.current[index] = element;
+                                }}
+                              >
+                                {paragraph.text}
+                              </p>
+                            ))}
+                          </div>
+                        </article>
+                      ) : (
+                        <p className="empty-state">Transcript content will appear here after import.</p>
+                      )
+                    ) : activeTab === "translation" ? (
+                      <>
+                      {!hasCompletedTranslation ? (
+                        <div className="tab-panel-actions panel-empty-actions">
+                          <button
+                            className="primary-button"
+                            type="button"
+                              onClick={() => detail && void handleStartTranslation(detail.video.id)}
+                              disabled={!canStartTranslation}
+                            >
+                              {translationRequestVideoId === detail?.video.id || translationIsRunning
+                                ? "Translating..."
+                                : "Translate"}
+                            </button>
+                          </div>
+                        ) : null}
+                        {translationParagraphs.length ? (
+                          translationParagraphs.map((translation) => (
+                            <article key={translation.translation.id} className="reading-surface">
+                              <ProgressHeader
+                                title="Translation"
+                                progress={translation.translation.progress}
+                                status={translation.translation.status}
+                                wordCount={translation.translation.word_count}
+                                durationMs={translation.translation.duration_ms}
+                                error={
+                                  translation.translation.status === "failed"
+                                    ? translation.translation.error_message
+                                    : null
+                                }
+                              />
+                              <div className="reading-flow">
+                                {translation.paragraphs.map((paragraph, index) => (
+                                  <p
+                                    key={`${translation.translation.id}-${index}`}
+                                    ref={(element) => {
+                                      const refs = translationParagraphRefs.current[translation.translation.id] ?? [];
+                                      refs[index] = element;
+                                      translationParagraphRefs.current[translation.translation.id] = refs;
+                                    }}
+                                  >
+                                    {paragraph}
+                                  </p>
+                                ))}
+                              </div>
+                            </article>
+                          ))
+                        ) : transcriptIsPending ? (
+                          <div className="panel-empty-state">
+                            <p className="empty-state">Waiting for the transcript to be completed.</p>
+                          </div>
+                        ) : (
+                          <div className="panel-empty-state">
+                            <p className="empty-state">No translation variants yet.</p>
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <div className="summary-pane">
+                      {!hasAnySummaries ? (
+                        <div className="summary-hero panel-empty-actions">
+                          <button
+                            className="primary-button"
+                            type="button"
+                              onClick={() => detail && void handleGenerateSummaries(detail.video.id)}
+                              disabled={!detail || !transcriptIsReady || summaryIsGenerating}
+                            >
+                              {summaryIsGenerating ? "Generating..." : "Generate summary"}
+                            </button>
+                          </div>
+                        ) : null}
+
+                        {!summaryHasReturned && summaryIsGenerating ? (
+                          <div className="summary-loading" aria-live="polite">
+                            <span className="summary-spinner" aria-hidden="true" />
+                            <p className="empty-state">Summaries are being generated.</p>
+                          </div>
+                        ) : null}
+
+                        {!summaryHasReturned && !summaryIsGenerating ? (
+                          <p className="empty-state summary-empty">
+                            Generate summary to create a concise overview for this video.
+                          </p>
+                        ) : null}
+
+                        {visibleSummaries.map((summary) => (
+                          <article key={summary.id} className="reading-surface summary-card">
+                            <div className="summary-card-header">
+                              <span className="eyebrow">
+                                {summary.source_kind === "transcript" ? "Transcript Summary" : "Translation Summary"}
+                              </span>
+                              <span className="summary-language">{summary.source_language}</span>
+                            </div>
+                            <div className="reading-flow">
+                              <p>{summary.text}</p>
+                            </div>
+                          </article>
+                        ))}
+
+                        {hasAnySummaries ? (
+                          <div className="summary-footer">
+                            <button
+                              className="secondary-button"
+                              type="button"
+                              onClick={() => detail && void handleGenerateSummaries(detail.video.id)}
+                              disabled={!detail || summaryIsGenerating}
+                            >
+                              {summaryIsGenerating ? "Regenerating..." : "Regenerate summary"}
+                            </button>
+                          </div>
+                        ) : null}
+
+                        {summaryHasReturned && summaryIsGenerating ? (
+                          <div className="summary-inline-loading" aria-live="polite">
+                            <span className="summary-spinner" aria-hidden="true" />
+                            <span>Waiting for the remaining summary...</span>
+                          </div>
+                        ) : null}
                       </div>
-                    ) : null}
-                    <div className="reading-flow">
-                      <p>{summary.text}</p>
-                    </div>
-                  </article>
-                ))}
-
-                {hasAnySummaries ? (
-                  <div className="summary-footer">
-                    <button
-                      className="secondary-button"
-                      type="button"
-                      onClick={() => detail && void handleGenerateSummaries(detail.video.id)}
-                      disabled={!detail || summaryIsGenerating}
-                    >
-                      {summaryIsGenerating ? "Regenerating..." : "Regenerate summary"}
-                    </button>
+                    )}
                   </div>
-                ) : null}
-
-                {summaryHasReturned && summaryIsGenerating ? (
-                  <div className="summary-inline-loading" aria-live="polite">
-                    <span className="summary-spinner" aria-hidden="true" />
-                    <span>Waiting for the remaining summary...</span>
-                  </div>
-                ) : null}
+                </div>
+              </div>
+            ) : (
+              <div className="detail-collapsed-bar detail-collapsed-bar-reading">
+                <div className="detail-collapsed-copy">
+                  {renderReadingWindowControls()}
+                  <span className="detail-section-label">Text hidden</span>
+                </div>
               </div>
             )}
-          </div>
+          </section>
         </div>
       </section>
       )}

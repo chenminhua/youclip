@@ -71,6 +71,15 @@ export async function markVideoNew(videoId: string): Promise<VideoRecord> {
   return invokeIfAvailable<VideoRecord>("mark_video_new", { videoId });
 }
 
+export async function openUrlInBrowser(url: string): Promise<void> {
+  if (!("__TAURI_INTERNALS__" in window)) {
+    window.open(url, "_blank", "noopener,noreferrer");
+    return;
+  }
+
+  return invokeIfAvailable<void>("open_url_in_browser", { url });
+}
+
 export async function importVideo(url: string, autoTranslate: boolean): Promise<ImportVideoResponse> {
   if (!("__TAURI_INTERNALS__" in window)) {
     const now = new Date().toISOString();
