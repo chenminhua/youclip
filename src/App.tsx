@@ -1,6 +1,7 @@
 import { FormEvent, PointerEvent as ReactPointerEvent, ReactNode, useEffect, useRef, useState } from "react";
 import {
   createNote,
+  deleteNote,
   generateSummaries,
   getAppSettings,
   getVideoDetail,
@@ -784,6 +785,7 @@ export default function App() {
   const [seekTargetSeconds, setSeekTargetSeconds] = useState<number | null>(null);
   const [noteDraft, setNoteDraft] = useState("");
   const [savingNote, setSavingNote] = useState(false);
+  const [deletingNoteId, setDeletingNoteId] = useState<string | null>(null);
   const [videoPaneCollapsed, setVideoPaneCollapsed] = useState(false);
   const [readingPaneCollapsed, setReadingPaneCollapsed] = useState(false);
   const [videoPaneRatio, setVideoPaneRatio] = useState(0.42);
@@ -829,6 +831,7 @@ export default function App() {
   useEffect(() => {
     setNoteDraft("");
     setSavingNote(false);
+    setDeletingNoteId(null);
     setSeekTargetSeconds(null);
   }, [selectedVideoId]);
 
@@ -1778,6 +1781,33 @@ export default function App() {
     }
   }
 
+  async function handleDeleteNote(noteId: string) {
+    if (!detail || deletingNoteId) {
+      return;
+    }
+
+    setDeletingNoteId(noteId);
+    setError(null);
+
+    try {
+      await deleteNote(noteId);
+      setDetail((current) => {
+        if (!current) {
+          return current;
+        }
+
+        return {
+          ...current,
+          notes: current.notes.filter((note) => note.id !== noteId)
+        };
+      });
+    } catch (deleteNoteError) {
+      setError(getErrorMessage(deleteNoteError));
+    } finally {
+      setDeletingNoteId(null);
+    }
+  }
+
   function renderReadingWindowControls() {
     return (
       <div className="window-controls" aria-label="Reading layout controls">
@@ -1835,10 +1865,10 @@ export default function App() {
   function renderReadingActions() {
     if (activeTab === "transcript") {
       return (
-        <div className="reading-floating-actions">
+        <div className="reading-header-actions">
           {transcriptText ? (
             <button
-              className="secondary-button jump-button"
+              className="secondary-button reading-action-button"
               type="button"
               onClick={() => void handleCopyContent("transcript", transcriptCopyText)}
             >
@@ -1846,7 +1876,7 @@ export default function App() {
             </button>
           ) : null}
           <button
-            className="secondary-button jump-button"
+            className="secondary-button reading-action-button"
             type="button"
             onClick={scrollToTranscriptPosition}
             disabled={!transcriptParagraphs.length}
@@ -1860,10 +1890,10 @@ export default function App() {
 
     if (activeTab === "translation" && primaryTranslation) {
       return (
-        <div className="reading-floating-actions">
+        <div className="reading-header-actions">
           {primaryTranslation.translation.text.trim() ? (
             <button
-              className="secondary-button jump-button"
+              className="secondary-button reading-action-button"
               type="button"
               onClick={() =>
                 void handleCopyContent(
@@ -1876,7 +1906,7 @@ export default function App() {
             </button>
           ) : null}
           <button
-            className="secondary-button jump-button"
+            className="secondary-button reading-action-button"
             type="button"
             onClick={() =>
               scrollToTranslationPosition(primaryTranslation.translation.id, primaryTranslation.paragraphs.length)
@@ -1892,9 +1922,9 @@ export default function App() {
 
     if (activeTab === "summary" && primarySummary?.text.trim()) {
       return (
-        <div className="reading-floating-actions">
+        <div className="reading-header-actions">
           <button
-            className="secondary-button jump-button"
+            className="secondary-button reading-action-button"
             type="button"
             onClick={() => void handleCopyContent(`summary-${primarySummary.id}`, primarySummary.text)}
           >
@@ -1996,6 +2026,15 @@ export default function App() {
                 <div className="note-content">
                   <p>{renderHighlightedText(note.content)}</p>
                 </div>
+                <button
+                  type="button"
+                  className="library-item-action library-item-action-delete note-delete-button"
+                  aria-label="Delete note"
+                  onClick={() => void handleDeleteNote(note.id)}
+                  disabled={deletingNoteId === note.id}
+                >
+                  <LibraryActionIcon action="delete" />
+                </button>
               </article>
             ))
           ) : (
@@ -2385,54 +2424,56 @@ export default function App() {
                 <div className="detail-tabs reading-shell-header">
                   <div className="detail-tabs-row">
                     {renderReadingWindowControls()}
-                    <div className="tab-switcher" role="tablist" aria-label="Video content">
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={activeTab === "transcript"}
-                        className={`tab-button ${activeTab === "transcript" ? "active" : ""}`}
-                        onClick={() => setActiveTab("transcript")}
-                      >
-                        Transcript
-                      </button>
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={activeTab === "translation"}
-                        className={`tab-button ${activeTab === "translation" ? "active" : ""}`}
-                        onClick={() => handleTabChange("translation")}
-                      >
-                        Translation
-                      </button>
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={activeTab === "summary"}
-                        className={`tab-button ${activeTab === "summary" ? "active" : ""}`}
-                        onClick={() => handleTabChange("summary")}
-                      >
-                        Summary
-                      </button>
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={activeTab === "notes"}
-                        className={`tab-button ${activeTab === "notes" ? "active" : ""}`}
-                        onClick={() => handleTabChange("notes")}
-                      >
-                        Notes
-                      </button>
+                    <div className="reading-tabs-group">
+                      {readingActions}
+                      <div className="tab-switcher" role="tablist" aria-label="Video content">
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={activeTab === "transcript"}
+                          className={`tab-button ${activeTab === "transcript" ? "active" : ""}`}
+                          onClick={() => setActiveTab("transcript")}
+                        >
+                          Transcript
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={activeTab === "translation"}
+                          className={`tab-button ${activeTab === "translation" ? "active" : ""}`}
+                          onClick={() => handleTabChange("translation")}
+                        >
+                          Translation
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={activeTab === "summary"}
+                          className={`tab-button ${activeTab === "summary" ? "active" : ""}`}
+                          onClick={() => handleTabChange("summary")}
+                        >
+                          Summary
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={activeTab === "notes"}
+                          className={`tab-button ${activeTab === "notes" ? "active" : ""}`}
+                          onClick={() => handleTabChange("notes")}
+                        >
+                          Notes
+                        </button>
+                      </div>
                     </div>
                   </div>
                   {renderReadingSearchBar()}
                 </div>
 
                 <div
-                  className={`pane-body reading-pane-body ${readingActions ? "has-floating-actions" : ""} ${
+                  className={`pane-body reading-pane-body ${
                     activeTab === "translation" || activeTab === "summary" ? "translations-stack" : ""
                   }`}
                 >
-                  {readingActions}
                   {activeTab === "notes" ? (
                     renderNotesPane()
                   ) : (

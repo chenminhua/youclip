@@ -1218,6 +1218,19 @@ impl Storage {
         Ok(note)
     }
 
+    fn delete_note(&self, note_id: &str) -> Result<(), String> {
+        let connection = self.connection()?;
+        let deleted_rows = connection
+            .execute("DELETE FROM notes WHERE id = ?1", [note_id])
+            .map_err(|error| format!("Failed to delete note: {error}"))?;
+
+        if deleted_rows == 0 {
+            return Err("Note not found".to_string());
+        }
+
+        Ok(())
+    }
+
     fn video_dir(&self, video_id: &str) -> PathBuf {
         self.root_dir.join("videos").join(video_id)
     }
@@ -3556,6 +3569,11 @@ fn create_note(
 }
 
 #[tauri::command]
+fn delete_note(note_id: String, state: State<'_, AppState>) -> Result<(), String> {
+    state.storage.delete_note(&note_id)
+}
+
+#[tauri::command]
 fn trash_video(video_id: String, state: State<'_, AppState>) -> Result<VideoRecord, String> {
     let deleted_at = timestamp_now();
     state
@@ -3968,6 +3986,7 @@ pub fn run() {
             start_translation,
             generate_summaries,
             create_note,
+            delete_note,
             update_video_playback_position,
             trash_video,
             restore_video,

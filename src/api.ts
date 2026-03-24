@@ -143,6 +143,14 @@ export async function createNote(
   return invokeIfAvailable<NoteRecord>("create_note", { videoId, timestampSeconds, content });
 }
 
+export async function deleteNote(noteId: string): Promise<void> {
+  if (!("__TAURI_INTERNALS__" in window)) {
+    throw new Error("Tauri runtime unavailable");
+  }
+
+  return invokeIfAvailable<void>("delete_note", { noteId });
+}
+
 export async function getAppSettings(): Promise<AppSettings> {
   if (!("__TAURI_INTERNALS__" in window)) {
     return {

@@ -372,6 +372,16 @@ select {
   justify-content: space-between;
   gap: 8px;
   padding: 0;
+  min-width: 0;
+}
+
+.reading-tabs-group {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  min-width: 0;
+  margin-left: auto;
 }
 
 .library-list,
@@ -730,33 +740,15 @@ select {
 }
 
 .reading-pane-body {
-  position: relative;
   overflow: hidden;
   padding: 0 16px 16px;
 }
 
-.reading-floating-actions {
+.reading-header-actions {
   display: flex;
-  flex-direction: column;
-  align-items: flex-end;
+  align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
-  position: absolute;
-  top: 18px;
-  right: 18px;
-  z-index: 3;
-  opacity: 0;
-  transform: translateY(-6px);
-  pointer-events: none;
-  transition:
-    opacity 180ms ease,
-    transform 180ms ease;
-}
-
-.reading-pane-body.has-floating-actions:hover .reading-floating-actions,
-.reading-pane-body.has-floating-actions:focus-within .reading-floating-actions {
-  opacity: 1;
-  transform: translateY(0);
-  pointer-events: auto;
 }
 
 .reading-scroll-area {
@@ -842,10 +834,9 @@ select {
   background: rgba(255, 255, 255, 0.1);
 }
 
-.jump-button {
-  pointer-events: auto;
+.reading-action-button {
   min-width: 68px;
-  padding: 5px 10px;
+  padding: 8px 12px;
   border-radius: 12px;
   border: 1px solid rgba(255, 255, 255, 0.1);
   background: rgba(22, 29, 43, 0.72);
@@ -864,14 +855,14 @@ select {
     color 180ms ease;
 }
 
-.jump-button:hover {
+.reading-action-button:hover {
   transform: translateY(-1px);
   background: rgba(33, 44, 63, 0.92);
   border-color: rgba(226, 188, 114, 0.24);
   color: #fff6df;
 }
 
-.jump-button:disabled {
+.reading-action-button:disabled {
   opacity: 0.5;
   cursor: not-allowed;
   transform: none;
@@ -927,7 +918,7 @@ select {
 
 .notes-pane {
   flex: 1 1 auto;
-  min-height: 100%;
+  min-height: 0;
   overflow: hidden;
   gap: 10px;
 }
@@ -941,7 +932,7 @@ select {
 
 .note-card {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-columns: auto minmax(0, 1fr) auto;
   gap: 10px;
   align-items: start;
   padding: 10px 12px;
@@ -979,9 +970,24 @@ select {
   line-height: 1.55;
 }
 
+.note-delete-button {
+  align-self: start;
+}
+
+.note-delete-button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  transform: none;
+}
+
 .notes-composer {
   flex: 0 0 auto;
+  position: sticky;
+  bottom: 0;
   padding: 0 28px 0 0;
+  margin-top: auto;
+  background: linear-gradient(180deg, rgba(53, 66, 91, 0), rgba(45, 56, 79, 0.96) 24%);
+  z-index: 1;
 }
 
 .notes-composer-header {
@@ -1241,9 +1247,10 @@ select {
     padding: 12px;
   }
 
-  .reading-floating-actions {
-    top: 16px;
-    right: 12px;
+  .reading-tabs-group {
+    width: 100%;
+    justify-content: flex-start;
+    margin-left: 0;
   }
 
   .settings-grid {
@@ -1268,10 +1275,8 @@ select {
     width: 100%;
   }
 
-  .reading-floating-actions {
-    opacity: 1;
-    transform: none;
-    pointer-events: auto;
+  .reading-header-actions {
+    width: 100%;
   }
 
   .modal-actions {
