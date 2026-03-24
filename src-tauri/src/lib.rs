@@ -1030,6 +1030,30 @@ impl Storage {
             .map_err(|error| format!("Failed to decode incomplete translations: {error}"))
     }
 
+    fn list_incomplete_transcripts(&self) -> Result<Vec<TranscriptRecord>, String> {
+        let connection = self.connection()?;
+        let mut statement = connection
+            .prepare(
+                "
+                SELECT
+                  id, video_id, source_type, source_language, raw_vtt_path, clean_text_path,
+                  fetch_status, fetch_error, progress_current, progress_total, progress_label,
+                  word_count, duration_ms, created_at, updated_at
+                FROM transcripts
+                WHERE fetch_status IN ('pending', 'running')
+                ORDER BY datetime(updated_at) DESC
+                ",
+            )
+            .map_err(|error| format!("Failed to prepare incomplete transcripts query: {error}"))?;
+
+        let rows = statement
+            .query_map([], map_transcript_row)
+            .map_err(|error| format!("Failed to query incomplete transcripts: {error}"))?;
+
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("Failed to decode incomplete transcripts: {error}"))
+    }
+
     fn upsert_summary(&self, summary: &SummaryRecord) -> Result<(), String> {
         let connection = self.connection()?;
         connection
@@ -1524,7 +1548,7 @@ fn split_text_for_translation(text: &str, max_chars: usize) -> Vec<String> {
 }
 
 fn run_yt_dlp(args: &[String]) -> Result<Vec<u8>, String> {
-    let output = Command::new("yt-dlp")
+    let output = Command::new(resolve_yt_dlp_path()?)
         .args(args)
         .output()
         .map_err(|error| format!("Failed to launch yt-dlp: {error}"))?;
@@ -1544,6 +1568,42 @@ fn run_yt_dlp(args: &[String]) -> Result<Vec<u8>, String> {
     };
 
     Err(detail)
+}
+
+fn resolve_yt_dlp_path() -> Result<PathBuf, String> {
+    let mut candidates = Vec::new();
+
+    let bundled_dev_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("resources")
+        .join("yt-dlp");
+    candidates.push(bundled_dev_path);
+
+    if let Ok(current_exe) = env::current_exe() {
+        if let Some(contents_dir) = current_exe.parent().and_then(Path::parent) {
+            candidates.push(contents_dir.join("Resources").join("yt-dlp"));
+            candidates.push(contents_dir.join("Resources").join("resources").join("yt-dlp"));
+        }
+    }
+
+    if let Some(explicit_path) = env::var_os("YT_DLP_PATH") {
+        candidates.push(PathBuf::from(explicit_path));
+    }
+
+    for candidate in &candidates {
+        if candidate.is_file() {
+            return Ok(candidate.clone());
+        }
+    }
+
+    let checked = candidates
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    Err(format!(
+        "Unable to locate bundled yt-dlp. Checked: {checked}"
+    ))
 }
 
 fn yt_dlp_error_detail(stdout: &[u8], stderr: &[u8], status: std::process::ExitStatus) -> String {
@@ -2040,7 +2100,7 @@ fn fetch_transcript(
         url.to_string(),
     ];
 
-    let output = Command::new("yt-dlp")
+    let output = Command::new(resolve_yt_dlp_path()?)
         .args(&args)
         .output()
         .map_err(|error| format!("Failed to launch yt-dlp: {error}"))?;
@@ -3059,6 +3119,26 @@ fn mark_translation_interrupted(
     );
 }
 
+fn mark_transcript_interrupted(
+    app_handle: &AppHandle,
+    storage: &Arc<Storage>,
+    transcript: &TranscriptRecord,
+    note: &str,
+) {
+    let mut failed = transcript.clone();
+    failed.fetch_status = "failed".to_string();
+    failed.fetch_error = Some(note.to_string());
+    failed.progress = Some(progress_state(
+        0,
+        TRANSCRIPT_PROGRESS_TOTAL_STEPS,
+        "Transcript interrupted",
+    ));
+    failed.updated_at = timestamp_now();
+    let _ = storage.upsert_transcript(&failed);
+    emit_transcript_progress(app_handle, &failed.video_id, &failed);
+    let _ = update_video_status(app_handle, storage, &failed.video_id, "failed", Some(note.to_string()));
+}
+
 fn finalize_resumed_translation(
     app_handle: &AppHandle,
     storage: &Arc<Storage>,
@@ -3225,63 +3305,37 @@ fn resume_incomplete_translations(app_handle: &AppHandle, storage: &Arc<Storage>
     }
 }
 
-fn spawn_import_job(
+fn mark_incomplete_transcripts_retryable(app_handle: &AppHandle, storage: &Arc<Storage>) {
+    let incomplete = match storage.list_incomplete_transcripts() {
+        Ok(value) => value,
+        Err(_) => return,
+    };
+
+    for transcript in incomplete {
+        mark_transcript_interrupted(
+            app_handle,
+            storage,
+            &transcript,
+            "Transcript fetch was interrupted. Retry to continue.",
+        );
+    }
+}
+
+fn spawn_transcript_job(
     app_handle: AppHandle,
     storage: Arc<Storage>,
     local_id: String,
-    extracted_video_id: String,
+    youtube_video_id: String,
     url: String,
+    metadata: YtDlpMetadata,
     created_at: String,
     auto_translate: bool,
 ) {
     thread::spawn(move || {
-        let metadata = match fetch_video_metadata(&url) {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                let updated_at = timestamp_now();
-                let video = imported_video_record(
-                    &local_id,
-                    extracted_video_id.clone(),
-                    &url,
-                    None,
-                    "failed",
-                    Some(error.clone()),
-                    &created_at,
-                    &updated_at,
-                );
-                let _ = storage.upsert_video(&video);
-                emit_video_progress(&app_handle, &video);
-                let transcript = failure_transcript(&local_id, &created_at, &updated_at, error);
-                let _ = storage.upsert_transcript(&transcript);
-                emit_transcript_progress(&app_handle, &local_id, &transcript);
-                let _ = storage.delete_translations_for_video(&local_id);
-                return;
-            }
-        };
-
-        let youtube_video_id = metadata
-            .id
-            .clone()
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| extracted_video_id.clone());
-        let metadata_updated_at = timestamp_now();
-
-        let metadata_video = imported_video_record(
-            &local_id,
-            youtube_video_id.clone(),
-            &url,
-            Some(&metadata),
-            "fetching_transcript",
-            Some("Fetching transcript in background.".to_string()),
-            &created_at,
-            &metadata_updated_at,
-        );
-        let _ = storage.upsert_video(&metadata_video);
-        emit_video_progress(&app_handle, &metadata_video);
         let running_transcript = transcript_placeholder(
             &local_id,
             &created_at,
-            &metadata_updated_at,
+            &timestamp_now(),
             "running",
             None,
             Some(progress_state(
@@ -3580,15 +3634,31 @@ fn import_video(
         return Err("This video already exist".to_string());
     }
 
+    let metadata = fetch_video_metadata(trimmed_url)?;
+    let youtube_video_id = metadata
+        .id
+        .clone()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| extracted_video_id.clone());
+
+    if youtube_video_id != extracted_video_id
+        && state
+            .storage
+            .find_video_by_youtube_video_id(&youtube_video_id)?
+            .is_some()
+    {
+        return Err("This video already exist".to_string());
+    }
+
     let created_at = timestamp_now();
     let local_id = Uuid::new_v4().to_string();
     let initial_video = imported_video_record(
         &local_id,
-        extracted_video_id.clone(),
+        youtube_video_id.clone(),
         trimmed_url,
-        None,
-        "pending",
-        Some("Import queued. Fetching metadata and transcript in background.".to_string()),
+        Some(&metadata),
+        "fetching_transcript",
+        Some("Fetching transcript in background.".to_string()),
         &created_at,
         &created_at,
     );
@@ -3599,7 +3669,7 @@ fn import_video(
             &created_at,
             "pending",
             None,
-            Some(progress_state(0, TRANSCRIPT_PROGRESS_TOTAL_STEPS, "Queued")),
+            Some(progress_state(0, TRANSCRIPT_PROGRESS_TOTAL_STEPS, "Queued for transcript fetch")),
         );
 
     state.storage.upsert_video(&initial_video)?;
@@ -3608,17 +3678,81 @@ fn import_video(
     emit_transcript_progress(&app_handle, &local_id, &initial_transcript);
 
     let storage = Arc::clone(&state.storage);
-    spawn_import_job(
+    spawn_transcript_job(
         app_handle,
         storage,
         local_id,
-        extracted_video_id,
+        youtube_video_id,
         trimmed_url.to_string(),
+        metadata,
         created_at,
         auto_translate,
     );
 
     Ok(serde_json::json!({ "video": initial_video }))
+}
+
+#[tauri::command]
+fn retry_transcript_fetch(
+    video_id: String,
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let detail = state.storage.get_video_detail(&video_id)?;
+    let transcript = detail
+        .transcript
+        .ok_or_else(|| "Transcript record is not available.".to_string())?;
+
+    if transcript.fetch_status == "pending" || transcript.fetch_status == "running" {
+        return Err("Transcript fetch is already running.".to_string());
+    }
+
+    let youtube_video_id = detail
+        .video
+        .youtube_video_id
+        .clone()
+        .or_else(|| extract_youtube_video_id(&detail.video.youtube_url))
+        .ok_or_else(|| "This video is missing a valid YouTube ID.".to_string())?;
+    let metadata = fetch_video_metadata(&detail.video.youtube_url)?;
+    let updated_at = timestamp_now();
+
+    let retrying_video = imported_video_record(
+        &detail.video.id,
+        youtube_video_id.clone(),
+        &detail.video.youtube_url,
+        Some(&metadata),
+        "fetching_transcript",
+        Some("Retrying transcript fetch in background.".to_string()),
+        &detail.video.created_at,
+        &updated_at,
+    );
+    state.storage.upsert_video(&retrying_video)?;
+    emit_video_progress(&app_handle, &retrying_video);
+
+    let queued_transcript = transcript_placeholder(
+        &detail.video.id,
+        &transcript.created_at,
+        &updated_at,
+        "pending",
+        None,
+        Some(progress_state(0, TRANSCRIPT_PROGRESS_TOTAL_STEPS, "Queued for transcript fetch")),
+    );
+    state.storage.upsert_transcript(&queued_transcript)?;
+    emit_transcript_progress(&app_handle, &detail.video.id, &queued_transcript);
+
+    let storage = Arc::clone(&state.storage);
+    spawn_transcript_job(
+        app_handle,
+        storage,
+        detail.video.id.clone(),
+        youtube_video_id,
+        detail.video.youtube_url.clone(),
+        metadata,
+        transcript.created_at,
+        false,
+    );
+
+    Ok(())
 }
 
 #[tauri::command]
@@ -3803,6 +3937,7 @@ pub fn run() {
     builder
         .setup(|app| {
             let state = app.state::<AppState>();
+            mark_incomplete_transcripts_retryable(&app.handle().clone(), &state.storage);
             resume_incomplete_translations(&app.handle().clone(), &state.storage);
 
             let window_url = if cfg!(debug_assertions) {
@@ -3829,6 +3964,7 @@ pub fn run() {
             list_videos,
             get_video_detail,
             import_video,
+            retry_transcript_fetch,
             start_translation,
             generate_summaries,
             create_note,

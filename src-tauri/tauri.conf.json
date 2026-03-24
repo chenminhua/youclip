@@ -18,6 +18,9 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "resources": [
+      "resources/yt-dlp"
+    ],
     "icon": [
       "icons/icon.png",
       "icons/icon.icns",

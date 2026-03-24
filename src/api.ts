@@ -115,6 +115,14 @@ export async function startTranslation(videoId: string): Promise<void> {
   return invokeIfAvailable<void>("start_translation", { videoId });
 }
 
+export async function retryTranscriptFetch(videoId: string): Promise<void> {
+  if (!("__TAURI_INTERNALS__" in window)) {
+    throw new Error("Tauri runtime unavailable");
+  }
+
+  return invokeIfAvailable<void>("retry_transcript_fetch", { videoId });
+}
+
 export async function generateSummaries(videoId: string): Promise<void> {
   if (!("__TAURI_INTERNALS__" in window)) {
     throw new Error("Tauri runtime unavailable");

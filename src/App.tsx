@@ -10,6 +10,7 @@ import {
   markVideoNew,
   openUrlInBrowser,
   restoreVideo,
+  retryTranscriptFetch,
   saveAppSettings,
   startTranslation,
   trashVideo,
@@ -772,6 +773,7 @@ export default function App() {
   const [importing, setImporting] = useState(false);
   const [importWithTranslation, setImportWithTranslation] = useState(false);
   const [summaryRequestVideoId, setSummaryRequestVideoId] = useState<string | null>(null);
+  const [transcriptRequestVideoId, setTranscriptRequestVideoId] = useState<string | null>(null);
   const [translationRequestVideoId, setTranslationRequestVideoId] = useState<string | null>(null);
   const [summaryStatusesByVideoId, setSummaryStatusesByVideoId] = useState<
     Record<string, Record<string, SummaryRecord["status"]>>
@@ -794,6 +796,7 @@ export default function App() {
   const readingSearchMatchRefs = useRef<Array<HTMLElement | null>>([]);
   const activeReadingMatchCountRef = useRef(0);
   const detailLayoutRef = useRef<HTMLDivElement | null>(null);
+  const selectedVideoIdRef = useRef<string | null>(null);
   const resizeDragStateRef = useRef<{
     pointerId: number;
     boundsTop: number;
@@ -812,6 +815,10 @@ export default function App() {
 
     void loadVideoDetail(selectedVideoId);
     setActiveTab("transcript");
+  }, [selectedVideoId]);
+
+  useEffect(() => {
+    selectedVideoIdRef.current = selectedVideoId;
   }, [selectedVideoId]);
 
   useEffect(() => {
@@ -960,6 +967,14 @@ export default function App() {
             transcript: payload.transcript
           };
         });
+
+        // The sidebar card metadata comes from the persisted video record, not the transcript payload.
+        // If a background video-progress event is missed, reloading here pulls the updated title/channel
+        // from SQLite after yt-dlp metadata has already been written.
+        void reloadVideos(payload.video_id);
+        if (selectedVideoIdRef.current === payload.video_id) {
+          void loadVideoDetail(payload.video_id);
+        }
       });
 
       const unlistenVideo = await listen<VideoProgressEvent>("video-progress", (event) => {
@@ -1376,6 +1391,20 @@ export default function App() {
     }
   }
 
+  async function handleRetryTranscript(videoId: string) {
+    setError(null);
+    setTranscriptRequestVideoId(videoId);
+
+    try {
+      await retryTranscriptFetch(videoId);
+      setActiveTab("transcript");
+    } catch (transcriptError) {
+      setError(getErrorMessage(transcriptError));
+    } finally {
+      setTranscriptRequestVideoId((current) => (current === videoId ? null : current));
+    }
+  }
+
   async function handleTrashVideo(videoId: string) {
     setError(null);
 
@@ -1462,6 +1491,8 @@ export default function App() {
     detail.transcript.fetch_status !== "failed";
   const transcriptIsReady =
     detail?.transcript?.fetch_status === "completed" && Boolean(detail.transcript.text.trim());
+  const transcriptHasFailed = detail?.transcript?.fetch_status === "failed";
+  const transcriptRetryInFlight = transcriptRequestVideoId === detail?.video.id;
   const translationIsRunning = detail?.translations.some(
     (translation) => translation.status === "pending" || translation.status === "running"
   ) ?? false;
@@ -2417,6 +2448,18 @@ export default function App() {
                             durationMs={detail.transcript.duration_ms}
                             error={detail.transcript.fetch_status === "failed" ? detail.transcript.fetch_error : null}
                           />
+                          {transcriptHasFailed ? (
+                            <div className="tab-panel-actions panel-empty-actions">
+                              <button
+                                className="primary-button"
+                                type="button"
+                                onClick={() => detail && void handleRetryTranscript(detail.video.id)}
+                                disabled={transcriptRetryInFlight}
+                              >
+                                {transcriptRetryInFlight ? "Retrying..." : "Retry transcript"}
+                              </button>
+                            </div>
+                          ) : null}
                           <div className="reading-flow">
                             {transcriptParagraphs.map((paragraph, index) => (
                               <p
