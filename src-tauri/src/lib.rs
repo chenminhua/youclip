@@ -1535,7 +1535,7 @@ fn split_text_for_translation(text: &str, max_chars: usize) -> Vec<String> {
                 while !candidate.is_char_boundary(end) {
                     end -= 1;
                 }
-                chunks.push(candidate[start..end].trim().to_string());
+                chunks.push(candidate[start..end].to_string());
                 start = end;
             }
             continue;
