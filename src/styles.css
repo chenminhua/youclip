@@ -37,6 +37,10 @@ select {
   position: relative;
 }
 
+.app-shell.sidebar-collapsed {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .sidebar {
   padding: 28px 14px;
   backdrop-filter: blur(14px);

@@ -755,6 +755,7 @@ function mapTranscriptIndexToTranslationIndex(
 
 export default function App() {
   const [activeScreen, setActiveScreen] = useState<AppScreen>("library");
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [videos, setVideos] = useState<VideoRecord[]>([]);
   const [libraryFilter, setLibraryFilter] = useState<LibraryFilter>("all");
   const [selectedVideoId, setSelectedVideoId] = useState<string | null>(null);
@@ -852,6 +853,12 @@ export default function App() {
 
   useEffect(() => {
     function handleGlobalKeyDown(event: KeyboardEvent) {
+      if (event.metaKey && !event.shiftKey && !event.ctrlKey && !event.altKey && event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        setSidebarCollapsed((current) => !current);
+        return;
+      }
+
       const canOpenReadingSearch =
         activeScreen === "library" &&
         !isImportModalOpen &&
@@ -1300,6 +1307,7 @@ export default function App() {
   ]
     .filter(Boolean)
     .join(" ");
+  const appShellClassName = ["app-shell", sidebarCollapsed ? "sidebar-collapsed" : ""].filter(Boolean).join(" ");
 
   function handleRemoveProfile(profileId: string) {
     setSettings((current) => {
@@ -2223,153 +2231,155 @@ export default function App() {
   }
 
   return (
-    <main className="app-shell">
-      <section className="sidebar">
-        <div className="library-toolbar">
-          <input
-            className="text-input"
-            type="search"
-            placeholder="Search title, channel, URL"
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-          />
-          <button className="icon-button" type="button" aria-label="Add YouTube video" onClick={openImportModal}>
-            +
-          </button>
-        </div>
+    <main className={appShellClassName}>
+      {!sidebarCollapsed ? (
+        <section className="sidebar">
+          <div className="library-toolbar">
+            <input
+              className="text-input"
+              type="search"
+              placeholder="Search title, channel, URL"
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+            />
+            <button className="icon-button" type="button" aria-label="Add YouTube video" onClick={openImportModal}>
+              +
+            </button>
+          </div>
 
-        <div className="tab-switcher" role="tablist" aria-label="Library scope">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={libraryFilter === "all"}
-            className={`tab-button ${libraryFilter === "all" ? "active" : ""}`}
-            onClick={() => setLibraryFilter("all")}
-          >
-            All
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={libraryFilter === "new"}
-            className={`tab-button ${libraryFilter === "new" ? "active" : ""}`}
-            onClick={() => setLibraryFilter("new")}
-          >
-            New
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={libraryFilter === "deleted"}
-            className={`tab-button ${libraryFilter === "deleted" ? "active" : ""}`}
-            onClick={() => setLibraryFilter("deleted")}
-          >
-            Deleted
-          </button>
-        </div>
-
-        <div className="library-list">
-          {loading ? <p className="empty-state">Loading library...</p> : null}
-
-          {!loading && filteredVideos.length === 0 ? (
-            <p className="empty-state">No videos match the current search.</p>
-          ) : null}
-
-          {filteredVideos.map((video) => (
-            <div
-              key={video.id}
-              className={`library-item status-${video.status} ${video.id === selectedVideoId ? "selected" : ""}`}
+          <div className="tab-switcher" role="tablist" aria-label="Library scope">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={libraryFilter === "all"}
+              className={`tab-button ${libraryFilter === "all" ? "active" : ""}`}
+              onClick={() => setLibraryFilter("all")}
             >
-              <button
-                type="button"
-                className="library-item-main"
-                onClick={() => setSelectedVideoId(video.id)}
+              All
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={libraryFilter === "new"}
+              className={`tab-button ${libraryFilter === "new" ? "active" : ""}`}
+              onClick={() => setLibraryFilter("new")}
+            >
+              New
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={libraryFilter === "deleted"}
+              className={`tab-button ${libraryFilter === "deleted" ? "active" : ""}`}
+              onClick={() => setLibraryFilter("deleted")}
+            >
+              Deleted
+            </button>
+          </div>
+
+          <div className="library-list">
+            {loading ? <p className="empty-state">Loading library...</p> : null}
+
+            {!loading && filteredVideos.length === 0 ? (
+              <p className="empty-state">No videos match the current search.</p>
+            ) : null}
+
+            {filteredVideos.map((video) => (
+              <div
+                key={video.id}
+                className={`library-item status-${video.status} ${video.id === selectedVideoId ? "selected" : ""}`}
               >
-                <div className="library-item-header">
-                  <strong className="library-item-title">{video.title}</strong>
-                  {isVideoProcessing(video, summaryProcessingVideoIds, summaryRequestVideoId) ? (
-                    <span className="library-item-spinner" aria-hidden="true" />
+                <button
+                  type="button"
+                  className="library-item-main"
+                  onClick={() => setSelectedVideoId(video.id)}
+                >
+                  <div className="library-item-header">
+                    <strong className="library-item-title">{video.title}</strong>
+                    {isVideoProcessing(video, summaryProcessingVideoIds, summaryRequestVideoId) ? (
+                      <span className="library-item-spinner" aria-hidden="true" />
+                    ) : null}
+                  </div>
+                  <div className="library-item-meta">
+                    <span className="library-item-channel">{video.channel_name}</span>
+                    <span className="library-item-duration">{formatDuration(video.duration_seconds)}</span>
+                  </div>
+                </button>
+
+                <div className="library-item-actions">
+                  {video.library_state === "deleted" ? (
+                    <button
+                      type="button"
+                      className="library-item-action library-item-action-restore"
+                      aria-label="Restore video"
+                      onClick={() => {
+                        setSelectedVideoId(video.id);
+                        void handleRestoreVideo(video.id);
+                      }}
+                    >
+                      <LibraryActionIcon action="restore" />
+                    </button>
+                  ) : null}
+
+                  {video.library_state === "new" ? (
+                    <>
+                      <button
+                        type="button"
+                        className="library-item-action library-item-action-delete"
+                        aria-label="Delete video"
+                        onClick={() => {
+                          setSelectedVideoId(video.id);
+                          void handleTrashVideo(video.id);
+                        }}
+                      >
+                        <LibraryActionIcon action="delete" />
+                      </button>
+                      <button
+                        type="button"
+                        className="library-item-action library-item-action-done"
+                        aria-label="Mark video done"
+                        onClick={() => {
+                          setSelectedVideoId(video.id);
+                          void handleMarkVideoDone(video.id);
+                        }}
+                      >
+                        <LibraryActionIcon action="done" />
+                      </button>
+                    </>
+                  ) : null}
+
+                  {video.library_state === "done" ? (
+                    <>
+                      <button
+                        type="button"
+                        className="library-item-action library-item-action-undo"
+                        aria-label="Mark video as new"
+                        onClick={() => {
+                          setSelectedVideoId(video.id);
+                          void handleMarkVideoNew(video.id);
+                        }}
+                      >
+                        <LibraryActionIcon action="undo" />
+                      </button>
+                      <button
+                        type="button"
+                        className="library-item-action library-item-action-delete"
+                        aria-label="Delete video"
+                        onClick={() => {
+                          setSelectedVideoId(video.id);
+                          void handleTrashVideo(video.id);
+                        }}
+                      >
+                        <LibraryActionIcon action="delete" />
+                      </button>
+                    </>
                   ) : null}
                 </div>
-                <div className="library-item-meta">
-                  <span className="library-item-channel">{video.channel_name}</span>
-                  <span className="library-item-duration">{formatDuration(video.duration_seconds)}</span>
-                </div>
-              </button>
-
-              <div className="library-item-actions">
-                {video.library_state === "deleted" ? (
-                  <button
-                    type="button"
-                    className="library-item-action library-item-action-restore"
-                    aria-label="Restore video"
-                    onClick={() => {
-                      setSelectedVideoId(video.id);
-                      void handleRestoreVideo(video.id);
-                    }}
-                  >
-                    <LibraryActionIcon action="restore" />
-                  </button>
-                ) : null}
-
-                {video.library_state === "new" ? (
-                  <>
-                    <button
-                      type="button"
-                      className="library-item-action library-item-action-delete"
-                      aria-label="Delete video"
-                      onClick={() => {
-                        setSelectedVideoId(video.id);
-                        void handleTrashVideo(video.id);
-                      }}
-                    >
-                      <LibraryActionIcon action="delete" />
-                    </button>
-                    <button
-                      type="button"
-                      className="library-item-action library-item-action-done"
-                      aria-label="Mark video done"
-                      onClick={() => {
-                        setSelectedVideoId(video.id);
-                        void handleMarkVideoDone(video.id);
-                      }}
-                    >
-                      <LibraryActionIcon action="done" />
-                    </button>
-                  </>
-                ) : null}
-
-                {video.library_state === "done" ? (
-                  <>
-                    <button
-                      type="button"
-                      className="library-item-action library-item-action-undo"
-                      aria-label="Mark video as new"
-                      onClick={() => {
-                        setSelectedVideoId(video.id);
-                        void handleMarkVideoNew(video.id);
-                      }}
-                    >
-                      <LibraryActionIcon action="undo" />
-                    </button>
-                    <button
-                      type="button"
-                      className="library-item-action library-item-action-delete"
-                      aria-label="Delete video"
-                      onClick={() => {
-                        setSelectedVideoId(video.id);
-                        void handleTrashVideo(video.id);
-                      }}
-                    >
-                      <LibraryActionIcon action="delete" />
-                    </button>
-                  </>
-                ) : null}
               </div>
-            </div>
-          ))}
-        </div>
-      </section>
+            ))}
+          </div>
+        </section>
+      ) : null}
 
       {activeScreen === "settings" ? renderSettingsScreen() : (
       <section className="content-pane detail-pane">
